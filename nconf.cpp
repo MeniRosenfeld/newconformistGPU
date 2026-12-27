@@ -27,6 +27,11 @@
 #define CAP_BMP (CAP_GD | CAP_DRAW)
 #endif
 
+// use CHOLMOD (from SuiteSparse) to solve the equations
+#ifndef CAP_CHOLMOD
+#define CAP_CHOLMOD 0
+#endif
+
 #include "graph2.h"
 #include <unistd.h>
 #include <unordered_map>
@@ -769,8 +774,22 @@ void retrieve(pointmap& ptmap, int i) {
   }
 
 int draw_each = 100;
+}
+
+#include "solver.cpp"
+
+namespace nconf {
 
 void computemap(pointmap& ptmap) {
+
+  #if CAP_CHOLMOD
+  // the sparse solvers do not support pretty_borders
+  if(solver == solver_type::cholmod && !pretty_borders) {
+    cholmod_backend backend;
+    computemap_sparse(ptmap, backend);
+    return;
+    }
+  #endif
 
   string t = title;
 
@@ -1607,6 +1626,7 @@ int main(int argc, char **argv) {
     else if(s == "-q") draw_progress = false, text_progress = false;
     else if(s == "-qt") text_progress = false;
     else if(s == "-qd") draw_progress = false;
+    else if(s == "-solver") set_solver(next_arg());
     else if(s == "-cm") computemap(pts);
     else if(s == "-sm") savemap(next_arg());
     else if(s == "-sma") save_all_maps(next_arg());
