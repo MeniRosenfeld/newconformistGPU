@@ -32,14 +32,14 @@ struct mg_hierarchy {
   void init_inverse(mg_level& L) {
     for(int i: {0, 1}) {
       L.inv[i].resize(L.n);
-      for(int k=0; k<L.n; k++) {
+      parallel_for(L.n, [&] (int from, int to) { for(int k=from; k<to; k++) {
         float d = L.extra[i][k];
         for(int j=0; j<L.width; j++) {
           if(L.nei[k * L.width + j] < 0) { if(L.weight.empty()) continue; else break; }
           d += L.weight.empty() ? 1 : L.weight[k * L.width + j];
           }
         L.inv[i][k] = d > 0 ? 1/d : 0;
-        }
+        } });
       }
     }
   
@@ -50,16 +50,17 @@ struct mg_hierarchy {
     L.n = size(sys.nei);
     L.width = 4;
     L.nei.resize(4 * (size_t) L.n);
-    for(int k=0; k<L.n; k++) for(int j=0; j<4; j++) L.nei[4*(size_t)k+j] = sys.nei[k][j];
     L.at = sys.points;
-    for(int i: {0, 1}) {
-      L.extra[i].resize(L.n);
-      for(int k=0; k<L.n; k++) {
-        float e = sys.diag[i][k];
-        for(int k2: sys.nei[k]) if(k2 >= 0) e--;
-        L.extra[i][k] = e;
+    for(int i: {0, 1}) L.extra[i].resize(L.n);
+    parallel_for(L.n, [&] (int from, int to) { for(int k=from; k<to; k++) {
+      int qty = 0;
+      for(int j=0; j<4; j++) {
+        int k2 = sys.nei[k][j];
+        L.nei[4*(size_t)k+j] = k2;
+        if(k2 >= 0) qty++;
         }
-      }
+      for(int i: {0, 1}) L.extra[i][k] = sys.diag[i][k] - qty;
+      } });
     init_inverse(L);
     while(coarsen()) ;
     }
@@ -68,11 +69,23 @@ struct mg_hierarchy {
     mg_level C;
     auto& L = levels.back();
     
+    // The points are ordered by y (in every region separately), so every row of blocks is a range of indices, both here
+    // and in C. Each thread gets a number of whole rows, and it does not need the results of the other threads.
+    vector<int> first = {0}, coarse_first;
+    int threads = thread_count(L.n);
+    for(int t=1; t<threads; t++) {
+      int k = max<int>(first.back() + 1, (long long) L.n * t / threads);
+      while(k < L.n && (L.at[k].y >> 1) == (L.at[k-1].y >> 1)) k++;
+      if(k < L.n) first.push_back(k);
+      }
+    first.push_back(L.n);
+    threads = size(first) - 1;
+    
     // find the connected components inside the blocks; the neighbors have similar indices, so
     // these trees are very shallow
-    vector<int> root(L.n);
+    vector<int> root(L.n), qty(threads, 0);
     auto find = [&] (int a) { while(root[a] != a) a = root[a] = root[root[a]]; return a; };
-    for(int k=0; k<L.n; k++) {
+    in_threads(threads, [&] (int t) { for(int k=first[t]; k<first[t+1]; k++) {
       root[k] = k;
       auto p = L.at[k];
       for(int j=0; j<L.width; j++) {
@@ -84,17 +97,26 @@ struct mg_hierarchy {
         int a = find(k), b = find(k2);
         if(a < b) root[b] = a; else root[a] = b;
         }
-      }
+      } 
+      for(int k=first[t]; k<first[t+1]; k++) if(root[k] == k) qty[t]++;
+      });
+    
+    for(int t=0; t<threads; t++) coarse_first.push_back(C.n), C.n += qty[t];
+    coarse_first.push_back(C.n);
     
     L.parent.resize(L.n);
-    for(int k=0; k<L.n; k++) {
-      int r = find(k);
-      if(r == k) {
-        L.parent[k] = C.n++;
-        C.at.emplace_back(L.at[k].x >> 1, L.at[k].y >> 1);
+    C.at.resize(C.n);
+    in_threads(threads, [&] (int t) {
+      int at = coarse_first[t];
+      for(int k=first[t]; k<first[t+1]; k++) {
+        int r = find(k);
+        if(r == k) {
+          C.at[at] = ipoint(L.at[k].x >> 1, L.at[k].y >> 1);
+          L.parent[k] = at++;
+          }
+        else L.parent[k] = L.parent[r];
         }
-      else L.parent[k] = L.parent[r];
-      }
+      });
     
     // stop when there is nothing left to connect
     if(C.n == L.n) {
@@ -104,11 +126,15 @@ struct mg_hierarchy {
       }
     
     C.child_start.assign(C.n + 1, 0);
-    for(int p: L.parent) C.child_start[p+1]++;
-    for(int c=0; c<C.n; c++) C.child_start[c+1] += C.child_start[c];
     C.child.resize(L.n);
-    auto pos = C.child_start;
-    for(int k=0; k<L.n; k++) C.child[pos[L.parent[k]]++] = k;
+    in_threads(threads, [&] (int t) {
+      int c0 = coarse_first[t], c1 = coarse_first[t+1];
+      vector<int> pos(c1 - c0 + 1, 0);
+      for(int k=first[t]; k<first[t+1]; k++) pos[L.parent[k] - c0 + 1]++;
+      pos[0] = first[t];
+      for(int c=c0; c<c1; c++) pos[c-c0+1] += pos[c-c0], C.child_start[c+1] = pos[c-c0+1];
+      for(int k=first[t]; k<first[t+1]; k++) C.child[pos[L.parent[k] - c0]++] = k;
+      });
     
     // On a grid with twice larger cells, there are twice fewer connections of twice smaller
     // conductance than what we get by adding them, hence the factor of 1/2.
@@ -116,10 +142,15 @@ struct mg_hierarchy {
     
     for(int i: {0, 1}) {
       C.extra[i].assign(C.n, 0);
-      for(int k=0; k<L.n; k++) C.extra[i][L.parent[k]] += L.extra[i][k];
-      // The known values of Y are along the whole boundary, but for X, they are just single points,
-      // and we have an extra resistance around them.
-      for(auto& e: C.extra[i]) e = i ? e / 2 : e / (1 + .11f * e);
+      in_threads(threads, [&] (int t) {
+        for(int k=first[t]; k<first[t+1]; k++) C.extra[i][L.parent[k]] += L.extra[i][k];
+        // The known values of Y are along the whole boundary, but for X, they are just single points,
+        // and we have an extra resistance around them.
+        for(int c=coarse_first[t]; c<coarse_first[t+1]; c++) {
+          auto& e = C.extra[i][c];
+          e = i ? e / 2 : e / (1 + .11f * e);
+          }
+        });
       }
     init_inverse(C);
     levels.push_back(std::move(C));
@@ -130,7 +161,8 @@ struct mg_hierarchy {
     size_t W = C.width;
     C.nei.assign(C.n * W, -1);
     C.weight.assign(C.n * W, 0);
-    for(int c=0; c<C.n; c++) {
+    std::atomic<bool> ok(true);
+    parallel_for(C.n, [&] (int from, int to) { for(int c=from; c<to; c++) {
       int *nei = &C.nei[c * W];
       float *weight = &C.weight[c * W];
       size_t qty = 0;
@@ -143,13 +175,13 @@ struct mg_hierarchy {
           if(c2 == c) continue;
           size_t at = 0;
           while(at < qty && nei[at] != c2) at++;
-          if(at == W) return false;
+          if(at == W) { ok = false; return; }
           if(at == qty) nei[qty++] = c2;
           weight[at] += L.weight.empty() ? .5f : L.weight[k * (size_t) L.width + j] / 2;
           }
         }
-      }
-    return true;
+      } });
+    return ok;
     }
   
   // --- the CPU version of the multigrid cycle ---

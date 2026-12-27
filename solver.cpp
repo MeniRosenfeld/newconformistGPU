@@ -13,7 +13,9 @@
 //
 // A backend sees only stencil_system: it knows nothing about shapes, sides or images.
 
+#include <atomic>
 #include <chrono>
+#include <thread>
 
 #if CAP_CHOLMOD
 #include <suitesparse/cholmod.h>
@@ -21,11 +23,35 @@
 
 namespace nconf {
 
+// call f(0), ..., f(qty-1), each in its own thread
+
+template<class F> void in_threads(int qty, const F& f) {
+  vector<std::thread> threads;
+  for(int t=1; t<qty; t++) threads.emplace_back([&f, t] { f(t); });
+  f(0);
+  for(auto& t: threads) t.join();
+  }
+
+// how many threads to use for n points; more would not help much, as they would wait for the memory
+int thread_count(int n) {
+  static const int available = max(1, min<int>(std::thread::hardware_concurrency(), 8));
+  return min(available, n / 20000 + 1);
+  }
+
+// call f(from, to) for ranges covering 0..n-1
+
+template<class F> void parallel_for(int n, const F& f) {
+  int threads = thread_count(n);
+  in_threads(threads, [&] (int t) { f(int((long long) n * t / threads), int((long long) n * (t+1) / threads)); });
+  }
+
 struct stencil_system {
   vector<ipoint> points;           // the location of every unknown
   vector<array<int, 4>> nei;       // unknowns in the directions dv[0..3], -1 if none
   vector<double> diag[2];          // for X and Y; these are small integers
   vector<ld> rhs[2];               // for X and Y
+  // keeps the memory
+  void clear() { points.clear(); nei.clear(); for(int i: {0, 1}) diag[i].clear(), rhs[i].clear(); }
   };
 
 struct solver_backend {
@@ -56,7 +82,7 @@ template<class Map> void add_to_system(Map& ptmap, vector2<int>& ids, stencil_sy
   sys.nei.resize(N);
   for(int i: {0, 1}) sys.diag[i].resize(N), sys.rhs[i].resize(N);
   
-  for(int k=first; k<N; k++) {
+  parallel_for(N - first, [&] (int from, int to) { for(int k=first+from; k<first+to; k++) {
     auto xy = sys.points[k];
     auto type = ptmap[xy].type;
     int xp = 0, yp = 0, bw = edge_boundary ? 2 : 1;
@@ -75,7 +101,7 @@ template<class Map> void add_to_system(Map& ptmap, vector2<int>& ids, stencil_sy
       }
     sys.diag[0][k] = xp; sys.rhs[0][k] = bx;
     sys.diag[1][k] = yp; sys.rhs[1][k] = by;
-    }
+    } });
   }
 
 void build_system(pointmap& ptmap, stencil_system& sys) {

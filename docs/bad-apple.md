@@ -92,6 +92,9 @@ FROM=1800 TO=1920 ./badapple-render.sh ./nconf-cuda input.mkv render \
 
 Here `pad` adds the side bars back. The log contains the time taken by each stage, in seconds, for every frame: `grep ^times render/part-1800-1920.log`
 
+Frames differ a lot, so the time per frame should be estimated using a few places in the video. Not everything can be done on the GPU ("finding regions" and "building grids" use only the CPU), so the GPU is idle for a part of the
+time. In WSL2, `nvidia-smi` shows how much it is used; the list of processes in the Windows Task Manager may not show it.
+
 ### 4. The whole video
 
 Run the same command without `FROM` and `TO`. `badapple-render.sh` (added) renders the video in parts of 600 frames (change this with `PART=<frames>`):
@@ -154,7 +157,7 @@ These were not described in the original documentation, so the descriptions are 
 | `-solver gpu` | `builtin` | Do all the main steps on the GPU; see [solvers.md](solvers.md) for this and the other solvers. |
 | `-edge-boundary` | off | Less distortion in long narrow branches. Recommended if there are few cuts. |
 | `-badapple-cut <pixels>` | 3 * | The width of the cuts. |
-| `-badapple-cut-ratio <ratio>` | 20 | When to cut; see above. Regions with holes, and with branches too deep for the available precision, are cut anyway. |
+| `-badapple-cut-ratio <ratio>` | 20 | When to cut; see above. Regions with holes are cut anyway, and so are the branches which are too deep for the available precision (on the GPU, only if they are wide enough for the tiles to be visible). |
 | `-badapple-soft-cut-ratio <ratio>` | 0 (off) | Soft cuts; see above. Needs `-solver gpu`. Works best with patterns having the symmetries of the {7,3} tiling, such as the ones created by `make-tiling.py`. |
 | `-badapple-min-speck <pixels>` | 4 * | Specks with fewer pixels are ignored: the region around covers them. 0 = keep all. |
 | `-badapple-min-region <pixels>` | 100 * | Regions with fewer pixels are left without tiles. |

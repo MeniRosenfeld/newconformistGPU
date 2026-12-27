@@ -49,7 +49,7 @@ The original command lines still work. Without any of the new options:
   very far from the main path, which were not reliable before either.
 * **Map files**: the format is the same, and we have checked that each version can load and draw the maps saved by the other one.
 * **Still images**: they can differ in single pixels, and far from the center, where they are sharper.
-* **Bad Apple maker**: the frames are **not** the same as before. The regions are cut in different places, since the best cuts are used; specks with fewer than 4 pixels are ignored (`-badapple-min-speck 0` turns this off); and the
+* **Bad Apple maker**: the frames are **not** the same as before. The regions are cut in different places, since the best cuts are used; specks with fewer than 4 pixels are ignored (`-badapple-min-speck 0` turns this off); all the holes of a region are cut at once; and the
   edges are drawn correctly. In larger outputs, the width of the cuts and the minimal size of a region are proportional to the size of the output.
 * **Dependencies**: `make nconf` needs the same libraries as before.
 
@@ -72,6 +72,7 @@ In the order of commits. Many of them can be used without the later ones, so the
 | `f64670f` | Bad Apple maker: rendering in parts, options of the encoder |
 | `4bacca4` | Bad Apple maker on the GPU: soft cuts, better alignment |
 | `abcc132` | Bad Apple maker: ignoring specks |
+| the commit after `b6cc17f` | Bad Apple maker: cutting all the holes at once, fewer and better cuts of deep branches; using many CPU threads |
 
 All the options are listed in [docs/bad-apple.md](docs/bad-apple.md#all-options), where the original ones are marked, and in [docs/solvers.md](docs/solvers.md). How the solvers and the GPU code are organized is described
 [there too](docs/solvers.md#for-developers).

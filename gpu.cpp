@@ -259,7 +259,7 @@ struct multigrid_solver {
     vector<float> fdiag(N);
     vector<double> drhs(N);
     for(int i: {0, 1}) {
-      for(int k=0; k<N; k++) fdiag[k] = sys.diag[i][k], drhs[k] = sys.rhs[i][k];
+      parallel_for(N, [&] (int from, int to) { for(int k=from; k<to; k++) fdiag[k] = sys.diag[i][k], drhs[k] = sys.rhs[i][k]; });
       diag[i].upload(fdiag); rhs[i].upload(drhs);
       hi[i].need(N * sizeof(double)); lo[i].need(N * sizeof(double));
       }
@@ -410,7 +410,9 @@ struct renderer {
   // a part of the system which is drawn separately
   struct region {
     int first, qty;
-    ld cscale, xcenter, depth;
+    ld cscale = 0, xcenter = 0, depth = 0;
+    // the unknowns which are too deep (not all of them), starting from the deepest one
+    vector<pair<ld, int>> too_deep;
     };
   
   multigrid_solver solver;
@@ -453,14 +455,17 @@ struct renderer {
     images[id].upload(data);
     }
 
-  // Compute the map; the regions should have first and qty given. Y and depth are computed first.
-  void solve_y(const stencil_system& sys) {
+  // Compute the map; the regions should have first and qty given. First call prepare, and then solve_y, which also
+  // computes depth.
+  void prepare(const stencil_system& sys) {
     solver.prepare(sys);
     vector<int> pos;
     pos.reserve(sys.points.size());
     for(auto p: sys.points) pos.push_back(p.y * SX + p.x);
     position.upload(pos);
-    
+    }
+  
+  void solve_y() {
     solver.solve(1, 1e-18);
     // this is not enough if there are points which are very close to the boundary
     deep = measure(false) > 30;
@@ -471,6 +476,9 @@ struct renderer {
     }
   
   bool deep;
+  
+  // points closer to the boundary than this are not drawn; the ones which matter are farther
+  double limit() { return deep ? 1e-23 : 1e-15; }
   
   void solve_x() {
     solver.solve(0, deep ? 1e-27 : 1e-18);
@@ -492,20 +500,25 @@ struct renderer {
     bounds.push_back(solver.N);
     int n = size(owner);
     chunks.upload(bounds);
-    result.need(3 * n * sizeof(double));
+    result.need(4 * n * sizeof(double));
     auto& S = solver;
     run("measure_map", n, chunks, S.levels[0].nei, S.hi[0], S.lo[0], S.hi[1], S.lo[1], result);
-    vector<double> data(3 * n), sx(regions.size(), 0), sy(regions.size(), 0), closest(regions.size(), .5);
+    vector<double> data(4 * n), sx(regions.size(), 0), sy(regions.size(), 0), closest(regions.size(), .5);
     result.download(data);
+    auto depth_of = [] (double z) { return z > 0 ? band_y(z, 0) : HUGE_VAL; };
+    for(auto& r: regions) r.too_deep.clear();
     for(int i=0; i<n; i++) {
       int r = owner[i];
-      sx[r] += data[3*i]; sy[r] += data[3*i+1]; closest[r] = min(closest[r], data[3*i+2]);
+      double z = data[4*i+2];
+      sx[r] += data[4*i]; sy[r] += data[4*i+1]; closest[r] = min(closest[r], z);
+      if(depth_of(z) > max_depth) regions[r].too_deep.emplace_back(depth_of(z), int(data[4*i+3]));
       }
     ld deepest = 0;
     for(int r=0; r<isize(regions); r++) {
+      sort(regions[r].too_deep.rbegin(), regions[r].too_deep.rend());
       // X should change as fast as Y
       if(known_x) regions[r].cscale = sqrt(sx[r] / sy[r]);
-      regions[r].depth = closest[r] > 0 ? band_y(closest[r], 0) : HUGE_VAL;
+      regions[r].depth = depth_of(closest[r]);
       deepest = max(deepest, regions[r].depth);
       }
     return deepest;
@@ -587,7 +600,7 @@ struct renderer {
     auto& S = solver;
     run("draw_map", r.qty, r.first, S.levels[0].nei, position, part_of, seam_first, seams, S.hi[0], S.lo[0], S.hi[1], S.lo[1], 
       double(r.xcenter), double(xscale), xmin, xcount, xmats, nperiods, periods, steps, 
-      images[image], width[image], height[image], out);
+      images[image], width[image], height[image], limit(), out);
     }
   };
 

@@ -188,16 +188,31 @@ FN double boundary_distance(double hi, double lo, int over) {
   return r.hi + r.lo;
   }
 
+// The points closer than this to the boundary of the region, in pixels, do not matter when we check whether there are any
+// points which are too deep: the tiles are too small to be visible there.
+#define VISIBLE 4
+
+FN int is_visible(GLOBAL const int *nei, int i) {
+  for(int d=0; d<4; d++) {
+    int j = i;
+    for(int s=0; s<VISIBLE && j >= 0; s++) j = nei[4*(size_t)j+d];
+    if(j < 0) return 0;
+    }
+  return 1;
+  }
+
 // For the points chunk[k] .. chunk[k+1]-1: the sums of squared differences of X and Y, which tell us how
-// X should be scaled, and the smallest distance of Y from the boundary. Points close to the boundary, and to
+// X should be scaled, the smallest distance of Y from the boundary in a visible point, and this point. Points close to the boundary, and to
 // the ends of the band (unless this is a ring), are less accurate, so they have smaller weights.
 KERNEL measure_map(int n, GLOBAL const int *chunk, GLOBAL const int *nei, 
   GLOBAL const double *xhi, GLOBAL const double *xlo, GLOBAL const double *yhi, GLOBAL const double *ylo, GLOBAL double *res) {
   START
   double sx = 0, sy = 0, closest = 1;
+  int where = -1;
   for(int i=chunk[k]; i<chunk[k+1]; i++) {
     double x = xhi[i], y = yhi[i];
-    closest = fmin(closest, boundary_distance(y, ylo[i], y > .5));
+    double distance = boundary_distance(y, ylo[i], y > .5);
+    if(distance < closest && is_visible(nei, i)) closest = distance, where = i;
     int right = nei[4*(size_t)i], down = nei[4*(size_t)i+3];
     if(right < 0 || down < 0) continue;
     double w = y * (1-y) * x * (1-x);
@@ -206,7 +221,7 @@ KERNEL measure_map(int n, GLOBAL const int *chunk, GLOBAL const int *nei,
     sx += w * (x1*x1 + x2*x2);
     sy += w * (y1*y1 + y2*y2);
     }
-  res[3*k] = sx; res[3*k+1] = sy; res[3*k+2] = closest;
+  res[4*k] = sx; res[4*k+1] = sy; res[4*k+2] = closest; res[4*k+3] = where;
   }
 
 // --- hyperbolic geometry; see mat.cpp and gpu.cpp ---
@@ -442,9 +457,11 @@ KERNEL draw_map(int n, int first, GLOBAL const int *nei, GLOBAL const int *posit
   GLOBAL const double *xhi, GLOBAL const double *xlo, GLOBAL const double *yhi, GLOBAL const double *ylo,
   double xcenter, double xscale, int xmin, int xcount, GLOBAL const double *xmats,
   int nperiods, GLOBAL const double *periods, GLOBAL const double *steps, 
-  GLOBAL const uint *image, int width, int height, GLOBAL uint *out) {
+  GLOBAL const uint *image, int width, int height, double limit, GLOBAL uint *out) {
   START
   int id = first + k;
+  // too deep to be known precisely, and too small to be visible; leave the original color
+  if(!(boundary_distance(yhi[id], ylo[id], yhi[id] > .5) > limit)) return;
   int c[4];
   c[0] = id; c[1] = nei[4*(size_t)id]; c[2] = nei[4*(size_t)id+3]; c[3] = -1;
   if(c[1] >= 0) c[3] = nei[4*(size_t)c[1]+3];

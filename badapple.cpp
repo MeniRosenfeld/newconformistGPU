@@ -257,37 +257,8 @@ pair<int, int> farthest_pair(const vector<tuple<ipoint, int>>& ab) {
   return res;
   }
 
-// the closest pair of points from the two lists (the first one, if there are many)
-
-pair<ipoint, ipoint> closest_pair(const vector<ipoint>& as, const vector<ipoint>& bs) {
-  vector<pair<ipoint, int>> sorted;
-  for(int i=0; i<isize(bs); i++) sorted.emplace_back(bs[i], i);
-  // operator< compares y first
-  sort(sorted.begin(), sorted.end());
-  
-  long long best = 1ll << 60;
-  pair<ipoint, ipoint> res;
-  for(auto a: as) {
-    long long abest = best;
-    int index = -1;
-    auto consider = [&] (const pair<ipoint, int>& b) {
-      long long dy = b.first.y - a.y;
-      if(dy * dy > abest) return false;
-      auto dist = sqdist(a, b.first);
-      if(dist < abest || (dist == abest && index >= 0 && b.second < index)) abest = dist, index = b.second;
-      return true;
-      };
-    auto mid = std::lower_bound(sorted.begin(), sorted.end(), make_pair(a, -1));
-    for(auto it = mid; it != sorted.end() && consider(*it); ++it) ;
-    for(auto it = mid; it != sorted.begin() && consider(*(it-1)); --it) ;
-    if(index >= 0) best = abest, res = {a, bs[index]};
-    }
-  return res;
-  }
-
 #if CAP_GPU
 bool use_gpu() { return solver == solver_type::gpu; }
-void gpu_add_region(const vector<ipoint>& pixels, int s, bool can_cut, ipoint cl1, ipoint cl2);
 bool gpu_process_regions();
 #endif
 
@@ -606,6 +577,83 @@ void remove_line(ipoint a, ipoint b, int s) {
     }
   }
 
+// Cut all the holes in the given region at once. The first component of its boundary is given by 'outer', and outer_index
+// has to be set for it (and then we use it to mark the other ones, adding their points to to_clear). Every hole is connected
+// to the outside, or to another hole, by the shortest lines possible (roughly: this is a minimum spanning tree).
+void remove_holes(const vector<ipoint>& origpixels, const vector<pair<ipoint, int>>& outer, vector2<array<int, 4>>& outer_index, vector<ipoint>& to_clear, int s) {
+  struct source { ipoint p; int component; };
+  vector<source> sources;
+  // the closest source for every pixel
+  static vector2<int> closest;
+  if(closest.empty()) closest.resize2(SX, SY);
+  for(auto p: origpixels) closest[p] = -1;
+  
+  struct connection { long long dist; int a, b; };
+  std::map<pair<int, int>, connection> connections;
+  auto connect = [&] (int a, int b) {
+    int ca = sources[a].component, cb = sources[b].component;
+    if(ca == cb) return;
+    if(ca > cb) std::swap(ca, cb), std::swap(a, b);
+    connection c{sqdist(sources[a].p, sources[b].p), a, b};
+    auto it = connections.emplace(make_pair(ca, cb), c);
+    if(!it.second && c.dist < it.first->second.dist) it.first->second = c;
+    };
+
+  vector<ipoint> queue;
+  auto add = [&] (ipoint p, int component) {
+    int id = sources.size();
+    int& c = closest[p];
+    if(c >= 0 && sources[c].component == component) return;
+    sources.push_back({p, component});
+    if(c >= 0) connect(c, id);
+    else c = id, queue.push_back(p);
+    };
+  
+  for(auto& o: outer) add(o.first, 0);
+  int components = 1;
+  for(auto p: origpixels) for(int d0=0; d0<4; d0++) if(get_map(p + dv[d0]) != sideno && outer_index[p][d0] == -1) {
+    // go around the hole, in the same way as for the outer boundary
+    auto xy = p; int d = d0;
+    do {
+      outer_index[xy][d] = -2;
+      to_clear.push_back(xy);
+      add(xy, components);
+      auto xy1 = xy + dv[d];
+      if(get_map(xy1) == sideno) xy = xy1, d = (d+3) & 3;
+      else d = (d+1) & 3;
+      while(get_map(xy + dv[d]) == sideno) xy = xy + dv[d], d = (d+3) & 3;
+      }
+    while(!(xy == p && d == d0));
+    components++;
+    }
+  
+  for(int i=0; i<isize(queue); i++) {
+    auto p = queue[i];
+    int c = closest[p];
+    for(auto dir: dv) {
+      auto p1 = p + dir;
+      if(get_map(p1) != sideno) continue;
+      int& c1 = closest[p1];
+      if(c1 < 0) c1 = c, queue.push_back(p1);
+      else if(c1 != c) connect(c, c1);
+      }
+    }
+  
+  vector<connection> order;
+  for(auto& c: connections) order.push_back(c.second);
+  sort(order.begin(), order.end(), [] (const connection& a, const connection& b) { return a.dist < b.dist; });
+  vector<int> up(components);
+  for(int i=0; i<components; i++) up[i] = i;
+  auto root = [&] (int i) { while(up[i] != i) i = up[i] = up[up[i]]; return i; };
+  for(auto& c: order) {
+    int a = root(sources[c.a].component), b = root(sources[c.b].component);
+    if(a == b) continue;
+    up[a] = b;
+    remove_line(sources[c.b].p, sources[c.a].p, s);
+    }
+  printf("removed %d holes\n", components - 1);
+  }
+
 #if CAP_GPU
 // the ends of a cut; the parts are separated by the bottom or right edges of its pixels
 struct soft_cut { ipoint a, b; int s; };
@@ -675,7 +723,16 @@ vector<soft_cut> find_soft_cuts(const vector<pair<ipoint, int>>& outer, const ve
   return res;
   }
 
-void gpu_add_region(const vector<ipoint>& pixels, int s, bool can_cut, ipoint cl1, ipoint cl2, const vector<soft_cut>& cuts);
+// what we need to know about a region to cut it later
+struct region_shape {
+  bool can_cut;
+  ipoint cl1, cl2;       // the best cut
+  vector<pair<ipoint, int>> outer;
+  vector<array<int, 3>> facing;
+  vector<soft_cut> cuts;
+  };
+
+void gpu_add_region(const vector<ipoint>& pixels, int s, region_shape&& shape);
 #endif
 
 void split_and_process(const vector<ipoint>& origpixels, int s) {
@@ -746,10 +803,7 @@ void split_and_process(const vector<ipoint>& origpixels, int s) {
   printf("outer = %d, inner = %d\n", outer_count, int(inner.size()));
   
   if(inner.size()) {
-    vector<ipoint> outer_points;
-    for(auto& o: outer) outer_points.push_back(o.first);
-    auto [cl2, cl1] = closest_pair(outer_points, inner);
-    remove_line(cl1, cl2, s);
+    remove_holes(origpixels, outer, outer_index, to_clear, s);
     return;
     }
   
@@ -773,7 +827,9 @@ void split_and_process(const vector<ipoint>& origpixels, int s) {
       while(outer_index[xy][d] == -1) xy += dv[d], dist++;
       int j = outer_index[xy][d];
       
-      if(badapple_soft_ratio) facing.push_back({i, j, dist});
+      #if CAP_GPU
+      if(use_gpu()) facing.push_back({i, j, dist});
+      #endif
       
       int idist = abs(i - j);
       
@@ -791,7 +847,11 @@ void split_and_process(const vector<ipoint>& origpixels, int s) {
   if(bestval * badapple_cut_ratio >= 1) {
     bool can_cut = bestval * 20 < 1;
     #if CAP_GPU
-    if(use_gpu()) { gpu_add_region(origpixels, s, can_cut, cl1, cl2, find_soft_cuts(outer, facing, s)); return; }
+    if(use_gpu()) {
+      auto cuts = find_soft_cuts(outer, facing, s);
+      gpu_add_region(origpixels, s, { can_cut, cl1, cl2, std::move(outer), std::move(facing), std::move(cuts) });
+      return;
+      }
     #endif
     if(process_after_split(origpixels, s, can_cut)) return;
     printf("too deep, needs to be cut\n");
@@ -862,13 +922,11 @@ void process_frame() {
 struct type_only { ptype type = ptype::outside; };
 ld known_y(const type_only&) { return .5; }
 
-struct gpu_region {
+struct gpu_region : region_shape {
   int s, sideno;
-  bool can_cut;
-  ipoint cl1, cl2;       // where to cut if necessary
+  pair<ipoint, int> ends[2];  // the ends of the band, as elements of outer
   int first_sample, samples, first_lattice, lattice;
   bool failed;
-  vector<soft_cut> cuts;
   int parts;
   };
 
@@ -958,48 +1016,64 @@ void find_parts(gpu_region& r, int first) {
   gpu_part_of.resize(first);
   gpu_part_of.resize(N, 0);
   r.parts = 1;
-  // parts containing almost no lattice points cannot be aligned, so remove a cut and try again
+  if(r.cuts.empty()) return;
+
+  // directions in which we cannot go: 1 = right, 2 = down
+  vector<char> blocked(N - first, 0);
+  for(auto& c: r.cuts) {
+    ipoint lo(min(c.a.x, c.b.x), min(c.a.y, c.b.y)), hi(max(c.a.x, c.b.x), max(c.a.y, c.b.y));
+    // the direction of the cut is not known if it consists of one pixel, but then it is not needed
+    for(int y=lo.y; y<=hi.y; y++) for(int x=lo.x; x<=hi.x; x++) blocked[gpu_ids[y][x] - first] |= lo.x == hi.x ? 1 : 2;
+    }
+  vector<int> up(N - first);
+  for(int i=0; i<N-first; i++) up[i] = i;
+  auto root = [] (vector<int>& up, int i) { while(up[i] != i) i = up[i] = up[up[i]]; return i; };
+  for(int i=0; i<N-first; i++) for(int d: {0, 3}) {
+    int k = S.nei[first+i][d];
+    if(k < 0 || (blocked[i] & (d ? 2 : 1))) continue;
+    int a = root(up, i), b = root(up, k - first);
+    if(a != b) up[max(a, b)] = min(a, b);
+    }
+  int parts = 0;
+  vector<int> lattice_points;
+  for(int i=0; i<N-first; i++) {
+    int& p = gpu_part_of[first+i];
+    // the roots are the first points
+    if(up[i] == i) p = parts++, lattice_points.push_back(0);
+    else p = gpu_part_of[first + up[i]];
+    auto xy = S.points[first+i];
+    if(xy.x % lattice_step == 0 && xy.y % lattice_step == 0) lattice_points[p]++;
+    }
+
+  // parts containing almost no lattice points cannot be aligned, so remove cuts, and join the parts
+  vector<int> joined(parts);
+  for(int i=0; i<parts; i++) joined[i] = i;
   while(r.cuts.size()) {
-    // directions in which we cannot go: 1 = right, 2 = down
-    vector<char> blocked(N - first, 0);
-    for(auto& c: r.cuts) {
-      ipoint lo(min(c.a.x, c.b.x), min(c.a.y, c.b.y)), hi(max(c.a.x, c.b.x), max(c.a.y, c.b.y));
-      // the direction of the cut is not known if it consists of one pixel, but then it is not needed
-      for(int y=lo.y; y<=hi.y; y++) for(int x=lo.x; x<=hi.x; x++) blocked[gpu_ids[y][x] - first] |= lo.x == hi.x ? 1 : 2;
-      }
-    vector<int> up(N - first);
-    for(int i=0; i<N-first; i++) up[i] = i;
-    auto root = [&] (int i) { while(up[i] != i) i = up[i] = up[up[i]]; return i; };
-    for(int i=0; i<N-first; i++) for(int d: {0, 3}) {
-      int k = S.nei[first+i][d];
-      if(k < 0 || (blocked[i] & (d ? 2 : 1))) continue;
-      int a = root(i), b = root(k - first);
-      if(a != b) up[max(a, b)] = min(a, b);
-      }
-    r.parts = 0;
-    vector<int> lattice_points;
-    for(int i=0; i<N-first; i++) {
-      int& p = gpu_part_of[first+i];
-      if(up[i] == i) p = r.parts++, lattice_points.push_back(0);
-      else p = gpu_part_of[first + root(i)];
-      auto xy = S.points[first+i];
-      if(xy.x % lattice_step == 0 && xy.y % lattice_step == 0) lattice_points[p]++;
-      }
-    int worst = -1, worst_points = 6;
+    int worst = -1, worst_points = 6, wa = 0, wb = 0;
     for(int i=0; i<int(r.cuts.size()); i++) {
       int k = gpu_ids[middle(r.cuts[i])], k2 = S.nei[k][r.cuts[i].a.x == r.cuts[i].b.x ? 0 : 3];
-      int q = k2 < 0 || gpu_part_of[k] == gpu_part_of[k2] ? -1 : min(lattice_points[gpu_part_of[k]], lattice_points[gpu_part_of[k2]]);
-      if(q < worst_points) worst = i, worst_points = q;
+      int a = root(joined, gpu_part_of[k]), b = k2 < 0 ? a : root(joined, gpu_part_of[k2]);
+      int q = a == b ? -1 : min(lattice_points[a], lattice_points[b]);
+      if(q < worst_points) worst = i, worst_points = q, wa = a, wb = b;
       }
-    if(worst < 0) return;
+    if(worst < 0) break;
     r.cuts.erase(r.cuts.begin() + worst);
-    r.parts = 1;
-    std::fill(gpu_part_of.begin() + first, gpu_part_of.end(), 0);
+    if(wa != wb) joined[max(wa, wb)] = min(wa, wb), lattice_points[min(wa, wb)] += lattice_points[max(wa, wb)];
     }
+  
+  // no cuts left, so there may be some separated tiny parts, but they do not matter
+  if(r.cuts.empty()) {
+    std::fill(gpu_part_of.begin() + first, gpu_part_of.end(), 0);
+    return;
+    }
+  vector<int> number(parts);
+  r.parts = 0;
+  for(int i=0; i<parts; i++) { int a = root(joined, i); number[i] = a == i ? r.parts++ : number[a]; }
+  if(r.parts < parts) for(int k=first; k<N; k++) gpu_part_of[k] = number[gpu_part_of[k]];
   }
 
-void gpu_add_region(const vector<ipoint>& pixels, int s, bool can_cut, ipoint cl1, ipoint cl2, const vector<soft_cut>& cuts) {
-  if(gpu_regions.empty()) gpu_system = stencil_system();
+void gpu_add_region(const vector<ipoint>& pixels, int s, region_shape&& shape) {
+  if(gpu_regions.empty()) gpu_system.clear();
   ipoint lo = pixels[0], hi = pixels[0];
   for(auto p: pixels) {
     gpu_types[p].type = ptype::inside;
@@ -1020,10 +1094,11 @@ void gpu_add_region(const vector<ipoint>& pixels, int s, bool can_cut, ipoint cl
   gpu_renderer->regions.push_back(reg);
   
   gpu_region r;
-  r.s = s; r.sideno = sideno; r.can_cut = can_cut; r.cl1 = cl1; r.cl2 = cl2;
-  r.cuts = cuts;
+  (region_shape&) r = std::move(shape);
+  r.s = s; r.sideno = sideno;
+  r.ends[0] = {axy + dv[ad], ad^2}; r.ends[1] = {bxy + dv[bd], bd^2};
   find_parts(r, reg.first);
-  gpu_regions.push_back(r);
+  gpu_regions.push_back(std::move(r));
 
   for(int y=lo1.y; y<=hi1.y; y++) for(int x=lo1.x; x<=hi1.x; x++) gpu_types[y][x].type = ptype::outside;
   }
@@ -1164,6 +1239,47 @@ transmatrix match_frames(const transmatrix& F, const transmatrix& G, ld along) {
   return best;
   }
 
+// Some points of this region are too deep, so cut off the branches containing them.
+void cut_deep_branches(const gpu_region& g, const vector<pair<ld, int>>& too_deep) {
+  int os = g.outer.size();
+  std::map<pair<ipoint, int>, int> index_of;
+  for(int i=0; i<os; i++) index_of.emplace(g.outer[i], i);
+  auto find = [&] (ipoint p, int d) { auto it = index_of.find({p, d}); return it == index_of.end() ? -1 : it->second; };
+  int e0 = find(g.ends[0].first, g.ends[0].second), e1 = find(g.ends[1].first, g.ends[1].second);
+  
+  int cuts = 0;
+  vector<char> removed(os, false);
+  if(e0 >= 0 && e1 >= 0) for(auto& t: too_deep) {
+    // the closest place in the boundary
+    int at = -1, best_dist = 0;
+    for(int d=0; d<4; d++) {
+      int dist = 0;
+      auto p = gpu_system.points[t.second];
+      while(get_map(p + dv[d]) == g.sideno) p = p + dv[d], dist++;
+      int i = find(p, d);
+      if(i >= 0 && (at < 0 || dist < best_dist)) at = i, best_dist = dist;
+      }
+    if(at < 0 || removed[at]) continue;
+    // the best cut which has this place on one side, and the ends of the band on the other side
+    ld bestval = .05;
+    int from = -1, to = -1;
+    for(auto& f: g.facing) {
+      int i = min(f[0], f[1]), j = max(f[0], f[1]);
+      auto inside = [&] (int k) { return k >= i && k < j; };
+      if(inside(e0) != inside(e1) || inside(at) == inside(e0)) continue;
+      ld val = ld(f[2] + 1) / (inside(at) ? j - i : os - (j - i));
+      if(val < bestval) bestval = val, from = f[0], to = f[1];
+      }
+    if(from < 0) continue;
+    remove_line(g.outer[from].first, g.outer[to].first, g.s);
+    cuts++;
+    int i = min(from, to), j = max(from, to);
+    bool side = at >= i && at < j;
+    for(int k=0; k<os; k++) if((k >= i && k < j) == side) removed[k] = true;
+    }
+  if(!cuts) remove_line(g.cl1, g.cl2, g.s);
+  }
+
 // remove these regions from the system
 void gpu_remove_failed() {
   auto& regs = gpu_renderer->regions;
@@ -1180,7 +1296,8 @@ void gpu_remove_failed() {
       for(int t: {0, 1}) S.diag[t][k] = S.diag[t][k+shift], S.rhs[t][k] = S.rhs[t][k+shift];
       }
     r.first = at; at += r.qty;
-    regs[qty] = r; gpu_regions[qty] = gpu_regions[i]; qty++;
+    regs[qty] = r; if(qty != i) gpu_regions[qty] = std::move(gpu_regions[i]);
+    qty++;
     }
   regs.resize(qty); gpu_regions.resize(qty);
   S.points.resize(at); S.nei.resize(at); gpu_part_of.resize(at);
@@ -1209,7 +1326,9 @@ bool gpu_process_regions() {
   
   bool more_cuts = false;
   if(gpu_regions.size()) {
-    R.solve_y(gpu_system);
+    R.prepare(gpu_system);
+    stage_done("building grids");
+    R.solve_y();
     stage_done("solving");
     
     for(int i=0; i<isize(gpu_regions); i++) {
@@ -1219,7 +1338,7 @@ bool gpu_process_regions() {
       if(r.depth > gpu::max_depth && g.can_cut) {
         printf("region of %d points has depth %Lf, needs to be cut\n", r.qty, r.depth);
         sideno = g.sideno;
-        remove_line(g.cl1, g.cl2, g.s);
+        cut_deep_branches(g, r.too_deep);
         g.failed = more_cuts = true;
         }
       }
@@ -1393,7 +1512,10 @@ bool gpu_process_regions() {
       auto places = R.place(r, vector<int>(ids.begin() + g.first_lattice, ids.begin() + g.first_lattice + g.lattice), lattice_part, true);
       for(int j=0; j<g.lattice; j++) {
         auto p = lattice[j].p;
-        next_lattice[p.y / lattice_step][p.x / lattice_step] = hyperpoint{places[j][2], places[j][5], places[j][8]};
+        hyperpoint h{places[j][2], places[j][5], places[j][8]};
+        // not known in the narrow branches which are too deep to compute
+        if(!std::isfinite(h[0]) || !std::isfinite(h[1]) || !std::isfinite(h[2])) h = hyperpoint{0, 0, 1};
+        next_lattice[p.y / lattice_step][p.x / lattice_step] = h;
         }
       next_cuts.insert(next_cuts.end(), g.cuts.begin(), g.cuts.end());
       stage_done("drawing");
