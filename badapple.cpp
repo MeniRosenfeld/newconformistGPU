@@ -42,6 +42,9 @@ double size_factor() { return max(1., SY / 360.); }
 // width of the lines where the regions are cut; 0 = the same proportion as at the height of 360
 int badapple_cut = 0;
 
+// regions with fewer pixels are not mapped; 0 = the same proportion as 100 pixels at the height of 360
+int badapple_min_region = 0;
+
 // windy = black
 bitmap bblack, bwhite, bout, bblack1;
 
@@ -623,7 +626,7 @@ void process_frame() {
 
       for(auto pi: pixels) map_id[pi.y][pi.x] = sideno;
       
-      if(pixels.size() < 100 * size_factor() * size_factor()) {
+      if(pixels.size() < (badapple_min_region ? badapple_min_region : 100 * size_factor() * size_factor())) {
         for(auto pi: pixels) {
           opixels[pi] = ipixels_scaled(pi.x, pi.y);
           }

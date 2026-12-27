@@ -194,6 +194,28 @@ projection. See [here](https://twitter.com/ZenoRogue/status/1145454607298174981)
 
 `-cheetah`, `-excheetah`: an experiment with shape changing (undocumented). See [here](https://twitter.com/ZenoRogue/status/1096097650057846785).
 
+# Faster mapping
+
+`make nconf-cholmod` builds a version which solves the equations with CHOLMOD (from [SuiteSparse](https://github.com/DrTimothyAldenDavis/SuiteSparse); `libsuitesparse-dev`
+in Debian and Ubuntu) instead of the simple Gaussian elimination described above. This is much faster for large images, and more accurate. The BLAS library should be told to use a single
+thread, e.g., with `OPENBLAS_NUM_THREADS=1`; run several processes in parallel instead.
+
+`-solver <builtin|cholmod>`: choose the solver.
+
+`tests/shapes.sh` and `tests/compare_maps.py` can be used to compare the results.
+
+# Bad Apple
+
+`-badapple-in <video> <width> <height> <frame rate>`: use the given video as the input. The size has to be the actual size of the video. By default, `../bad-apple.mkv`, 480x360, 30 FPS.
+
+`-badapple-scale <factor>`: the output is larger than the input by this factor.
+
+`-badapple-cut <pixels>`: the width of the lines cutting the regions into simpler ones (default: 3 pixels at the height of 360, more in larger outputs).
+
+`-badapple-min-region <pixels>`: smaller regions are not mapped (default: 100 pixels at the height of 360, more in larger outputs).
+
+`-badapple-i <from> <to> <output.mp4>`: render the frames from `<from>` to `<to>-1`. The files `badapple-black.png` and `badapple-white.png` are the patterns, in the Poincaré disk model.
+
 # Obsolete commands
 
 These commands come from earlier versions of Newconformist. It is better to use the commands above.

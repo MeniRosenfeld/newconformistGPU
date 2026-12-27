@@ -1804,6 +1804,9 @@ int main(int argc, char **argv) {
     else if(s == "-badapple-cut") {
       badapple_cut = atoi(next_arg());
       }
+    else if(s == "-badapple-min-region") {
+      badapple_min_region = atoi(next_arg());
+      }
     else if(s == "-badapple-scale") {
       badapple_scale = atof(next_arg());
       }
