@@ -42,6 +42,13 @@ double size_factor() { return max(1., SY / 360.); }
 // width of the lines where the regions are cut; 0 = the same proportion as at the height of 360
 int badapple_cut = 0;
 
+// a region is cut if going around it is this many times longer than the cut; larger = fewer cuts
+ld badapple_cut_ratio = 20;
+
+// with a larger ratio, regions are still cut if some points have the band coordinate larger than this,
+// because ld is not precise enough there
+const ld max_depth = 33;
+
 // regions with fewer pixels are not mapped; 0 = the same proportion as 100 pixels at the height of 360
 int badapple_min_region = 0;
 
@@ -370,7 +377,8 @@ shift_data choose_best_shift(const vector<ipoint> pixels, const vector<ipoint> m
 
 int next_region;
 
-void process_after_split(const vector<ipoint> origpixels, int s) {
+// returns false if the region should be cut because it is too deep (only if can_cut)
+bool process_after_split(const vector<ipoint> origpixels, int s, bool can_cut) {
   auto pixels = origpixels;
 
   string t = title;
@@ -378,8 +386,16 @@ void process_after_split(const vector<ipoint> origpixels, int s) {
   title = title + " region "  + std::to_string(next_region);
 
   extend_outside(pixels);
-  if(!prepare_for_mapping(pixels)) { title = t; return; }
+  if(!prepare_for_mapping(pixels)) { title = t; return true; }
   computemap(pts);
+  
+  ld depth = 0;
+  for(auto xy: pixels) if(pts[xy].type == ptype::inside) {
+    ld y = abs(unband(pts[xy].x, cside(), 0).second);
+    if(!(y <= depth)) depth = isnan(y) ? HUGE_VAL : y;
+    }
+  printf("depth: %Lf\n", depth);
+  if(can_cut && depth > max_depth) { title = t; return false; }
   
   if(badapple_scale <= .5) {
     for(int y=0; y<SY; y++) {
@@ -397,7 +413,7 @@ void process_after_split(const vector<ipoint> origpixels, int s) {
     for(auto pi: pixels) 
       opixels[pi.y][pi.x] = ipixels_scaled(pi.x, pi.y);
     title = t;
-    return;
+    return true;
     }
   
   auto& pattern = s ? bwhite : bblack;        
@@ -486,6 +502,7 @@ void process_after_split(const vector<ipoint> origpixels, int s) {
   printf("\n");
   
   title = t;
+  return true;
   }
 
 void remove_line(ipoint a, ipoint b, int s) {
@@ -566,9 +583,11 @@ void split_and_process(const vector<ipoint> origpixels, int s) {
     return;
     }
   
-  if(1) {
-    ld bestval = 1;
-    ipoint cl1, cl2;
+  // find the best cut
+  ld bestval = HUGE_VAL;
+  ipoint cl1, cl2;
+
+  {
     int os = outer.size();
     int ii=0, ij=0;
 
@@ -585,19 +604,22 @@ void split_and_process(const vector<ipoint> origpixels, int s) {
       
       if(idist > os/2) idist = os - idist;
 
-      ld val = 20 * (dist+1) / idist;
+      if(!idist) continue;
+      ld val = ld(dist+1) / idist;
       if(val >= bestval) continue;
 
       bestval = val, cl1 = oxy, cl2 = xy, ii = i, ij = j;
       }
-    if(bestval < 1) {
-      printf("indices = %d,%d\n", ii, ij);
-      remove_line(cl1, cl2, s);
-      return;
-      }
+    printf("indices = %d,%d\n", ii, ij);
+    }
+
+  if(bestval * badapple_cut_ratio >= 1) {
+    bool can_cut = bestval * 20 < 1;
+    if(process_after_split(origpixels, s, can_cut)) return;
+    printf("too deep, needs to be cut\n");
     }
   
-  process_after_split(origpixels, s);
+  remove_line(cl1, cl2, s);
   }
 
 void process_frame() {

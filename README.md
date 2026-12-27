@@ -212,6 +212,9 @@ thread, e.g., with `OPENBLAS_NUM_THREADS=1`; run several processes in parallel i
 
 `-badapple-cut <pixels>`: the width of the lines cutting the regions into simpler ones (default: 3 pixels at the height of 360, more in larger outputs).
 
+`-badapple-cut-ratio <ratio>`: a region is cut if going around it is this many times longer than the cut. The default is 20; use a larger number to get fewer cuts. Regions with holes
+are always cut, and so are the ones with branches so long that the computations would not be precise enough. Using `-edge-boundary` is recommended with large values.
+
 `-badapple-min-region <pixels>`: smaller regions are not mapped (default: 100 pixels at the height of 360, more in larger outputs).
 
 `-badapple-i <from> <to> <output.mp4>`: render the frames from `<from>` to `<to>-1`. The files `badapple-black.png` and `badapple-white.png` are the patterns, in the Poincaré disk model.
@@ -228,6 +231,8 @@ The points A and B are the points on the boundary closest to the given coordinat
 Coordinates are given relative to the original image, i.e., before scaling and adding margins.
 
 `-sb <file>`: save the current boundaries in text format. (*) No way to load this format.
+
+`-edge-boundary`: (before computing the mapping) assume that the boundary is at the edges of pixels when computing both coordinates. This reduces the distortion in long narrow branches.
 
 `-cm`: compute the mapping.
 
