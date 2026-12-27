@@ -43,7 +43,9 @@ hyperpoint far_equirectangular(transmatrix M, ld x, ld y, const vector<transmatr
     ld step = x > 0 ? far_step : -far_step;
     go(xpush(step)); x -= step;
     }
-  go(xpush(x));
+  // an error here is different for every point, and it grows later, so this has to be computed in the
+  // full precision (without std::, we would get the versions for doubles)
+  go({std::cosh(x), 0, std::sinh(x), 0, 1, 0, std::sinh(x), 0, std::cosh(x)});
   while(abs(y) > far_step) {
     ld step = y > 0 ? far_step : -far_step;
     go(ypush(step)); y -= step;
