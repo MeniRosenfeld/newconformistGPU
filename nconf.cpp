@@ -682,11 +682,11 @@ void build_equations(pointmap& ptmap, int i, bool fast) {
       for(auto np: nei) {
         auto& p2 = ptmap[np];
         if(p2.type == ptype::left_inf) p.bonus += 0;
-        else if(p2.type == ptype::right_inf) p.bonus += 1./xp;
+        else if(p2.type == ptype::right_inf) p.bonus += ld(1)/xp;
         else if(pretty_borders ? inner_border(p2.type) : inner(p2.type)) {
-          p.eqs.emplace_back(&p2, 1./xp);
-          if(p.type == ptype::inside_left_up && p2.type == ptype::inside_left_down) p.bonus += 1./xp;
-          if(p.type == ptype::inside_left_down && p2.type == ptype::inside_left_up) p.bonus -= 1./xp;
+          p.eqs.emplace_back(&p2, ld(1)/xp);
+          if(p.type == ptype::inside_left_up && p2.type == ptype::inside_left_down) p.bonus += ld(1)/xp;
+          if(p.type == ptype::inside_left_down && p2.type == ptype::inside_left_up) p.bonus -= ld(1)/xp;
           }
         }
       }
