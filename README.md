@@ -223,6 +223,14 @@ are always cut, and so are the ones with branches so long that the computations 
 
 `-badapple-min-region <pixels>`: smaller regions are not mapped (default: 100 pixels at the height of 360, more in larger outputs).
 
+`-badapple-encode <options>`: the options of ffmpeg used when creating the output (default: `"-pix_fmt yuv420p -codec:v libx264"`).
+
+`-badapple-load-state <file>`, `-badapple-save-state <file>`: to render an animation in parts without a jump between them, save the state after each part, and load it before the next one.
+
+`badapple-render.sh <nconf binary> <video> <directory> [options]` renders a long video in parts, and continues after the last finished part if it was interrupted.
+
+`make-tiling.py` creates patterns with regular hexagons and heptagons, which can be used by the Bad Apple maker or with `-zebra` (needs NumPy and Pillow).
+
 `-badapple-nopng`: do not save every frame as `testing*.png`, just create the video.
 
 `-badapple-i <from> <to> <output.mp4>`: render the frames from `<from>` to `<to>-1`. The files `badapple-black.png` and `badapple-white.png` are the patterns, in the Poincaré disk model.

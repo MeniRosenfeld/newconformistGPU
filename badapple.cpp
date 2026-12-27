@@ -33,6 +33,12 @@ int orig_sx = 480;
 int orig_sy = 360;
 string badapple_fps = "30";
 
+// options of ffmpeg for creating the output
+string badapple_encode = "-pix_fmt yuv420p -codec:v libx264";
+
+// where to load the state from before the first frame, and where to save it after the last one
+string badapple_load, badapple_save;
+
 // the output is larger than the input by this factor
 double badapple_scale = 1;
 
@@ -971,6 +977,35 @@ string shell_quote(const string& s) {
   return res + "'";
   }
 
+// Save or load the locations in the last frame, which the next one should be aligned to. This way, the
+// animation can be rendered in parts, and there is no jump between them.
+
+template<class T> void transfer_rows(vector2<T>& v, FILE *f, bool save) {
+  for(auto& row: v) {
+    auto qty = save ? fwrite(row.data(), sizeof(T), row.size(), f) : fread(row.data(), sizeof(T), row.size(), f);
+    if(qty != row.size()) die("could not transfer the state");
+    }
+  }
+
+void transfer_state(const string& fname, bool save) {
+  FILE *f = fopen(fname.c_str(), save ? "wb" : "rb");
+  if(!f) die("could not open: " + fname);
+  bool on_gpu = false;
+  #if CAP_GPU
+  on_gpu = use_gpu();
+  #endif
+  int header[3] = {SX, SY, on_gpu}, expected[3] = {SX, SY, on_gpu};
+  if(save) fwrite(header, sizeof(header), 1, f);
+  else if(fread(header, sizeof(header), 1, f) != 1 || !std::equal(header, header+3, expected))
+    die("this state is for other settings: " + fname);
+  #if CAP_GPU
+  if(on_gpu) transfer_rows(last_lattice, f, save);
+  else
+  #endif
+    transfer_rows(last_points, f, save);
+  if(fclose(f)) die("could not write: " + fname);
+  }
+
 void badapple(int fbase, int froof, const char *outfile) {
   SX = orig_sx * badapple_scale; SY = orig_sy * badapple_scale;
   ipixels.resize2(orig_sx, orig_sy);
@@ -1010,7 +1045,9 @@ void badapple(int fbase, int froof, const char *outfile) {
     fprintf(stderr, "in child\n");
    fprintf(stderr, "making fformat\n");
     ::close(tab[0]);
-    string command = "ffmpeg -y -i " + shell_quote(badapple_input) + " -f rawvideo -pix_fmt bgra /dev/fd/" + std::to_string(tab[1]) + " 2>/dev/null </dev/null";
+    // skip the frames we do not need
+    string skip = fbase > 0 ? " -vf trim=start_frame=" + std::to_string(fbase) + ",setpts=PTS-STARTPTS" : "";
+    string command = "ffmpeg -y -i " + shell_quote(badapple_input) + skip + " -f rawvideo -pix_fmt bgra /dev/fd/" + std::to_string(tab[1]) + " 2>/dev/null </dev/null";
     int sys = system(command.c_str());
     fprintf(stderr, "input system call returned %d: %s\n", sys, strerror(errno));
     ::close(tab[1]);
@@ -1035,7 +1072,7 @@ void badapple(int fbase, int froof, const char *outfile) {
     if(close(tab_out[1]) != 0) exit(1);
     if(close(tab_out[0]) != 0) exit(1);
     string command = "ffmpeg -y -f rawvideo -pix_fmt bgra -s " + std::to_string(SX) + "x" + std::to_string(SY)
-      + " -r " + shell_quote(badapple_fps) + " -i - -pix_fmt yuv420p -codec:v libx264 " + shell_quote(outfile) + " 2>/dev/null";
+      + " -r " + shell_quote(badapple_fps) + " -i - " + badapple_encode + " " + shell_quote(outfile) + " 2>/dev/null";
     int sys = system(command.c_str());
     fprintf(stderr, "output system call returned %d: %s\n", sys, strerror(errno));
     exit(0);
@@ -1052,7 +1089,9 @@ void badapple(int fbase, int froof, const char *outfile) {
   if(use_gpu()) gpu_init();
   #endif
   
-  for(int i=0; i<froof; i++) {
+  if(badapple_load != "") transfer_state(badapple_load, false);
+  
+  for(int i=fbase; i<froof; i++) {
   
     // auto oipixels = ipixels;
     
@@ -1061,7 +1100,6 @@ void badapple(int fbase, int froof, const char *outfile) {
     if(eof) { printf("the input ends at frame %d\n", i); break; }
     
     // if(i < 150 || i >= 180) continue;
-    if(i < fbase || i >= froof) continue;
     // if(i != 571) continue;
     printf("\n\nprocessing frame %d\n", i);
     stage_times.clear(); stage_done(nullptr);
@@ -1086,6 +1124,8 @@ void badapple(int fbase, int froof, const char *outfile) {
     char tformat[100]; sprintf(tformat, "testing%05d.png", i);
     writePng(tformat, bout);
     }
+  
+  if(badapple_save != "") transfer_state(badapple_save, true);
   
   video_out = 0;
   

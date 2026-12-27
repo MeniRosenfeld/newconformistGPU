@@ -1857,6 +1857,9 @@ int main(int argc, char **argv) {
       badapple_cut_ratio = atof(next_arg());
       }
     else if(s == "-badapple-nopng") badapple_png = false;
+    else if(s == "-badapple-encode") badapple_encode = next_arg();
+    else if(s == "-badapple-load-state") badapple_load = next_arg();
+    else if(s == "-badapple-save-state") badapple_save = next_arg();
     else if(s == "-badapple-min-region") {
       badapple_min_region = atoi(next_arg());
       }
