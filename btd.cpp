@@ -11,8 +11,10 @@ pair<ld, ld> unband(cpoint& c, sideinfo& si, ld shift) {
   y *= 2; y -= 1; // -1 .. 1
   x *= 2; x /= si.cscale[0];
 
-  y *= M_PI / 2;
-  x *= M_PI / 2;
+  // M_PI is only a double, which matters for y close to the boundary
+  static const ld pi = acos(ld(-1));
+  y *= pi / 2;
+  x *= pi / 2;
 
   y = -2 * atanh(tan(y/2));
   

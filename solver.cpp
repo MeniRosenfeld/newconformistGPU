@@ -250,6 +250,8 @@ int max_refinements = 5;
 void refined_solve(solver_backend& backend, const stencil_system& sys, int i, vector<ld>& x) {
   int N = size(sys.nei);
   x.assign(N, 0);
+  // the actual solution is x + low
+  vector<ld> low(N, 0);
   vector<double> r(sys.rhs[i].begin(), sys.rhs[i].end()), dx;
   double last = HUGE_VAL;
   for(int iter=0; iter<=max_refinements; iter++) {
@@ -260,14 +262,20 @@ void refined_solve(solver_backend& backend, const stencil_system& sys, int i, ve
     if(iter) printf("  refinement %d: largest change %.2e\n", iter, change);
     // no longer converging, we have reached the limit of precision
     if(iter && change > last / 2) break;
-    for(int k=0; k<N; k++) x[k] += dx[k];
-    if(change < 1e-19) break;
+    for(int k=0; k<N; k++) {
+      ld add = low[k] + dx[k], sum = x[k] + add, part = sum - x[k];
+      low[k] = (x[k] - (sum - part)) + (add - part);
+      x[k] = sum;
+      }
+    if(change < 1e-22) break;
     last = change;
     if(iter == max_refinements) break;
     for(int k=0; k<N; k++) {
-      ld res = sys.rhs[i][k] - sys.diag[i][k] * x[k];
-      for(int k2: sys.nei[k]) if(k2 >= 0) res += x[k2];
-      r[k] = res;
+      // neighbors have similar values, so (almost) nothing is lost when we start with the differences
+      ld res = sys.rhs[i][k], reslow = 0;
+      double others = sys.diag[i][k];
+      for(int k2: sys.nei[k]) if(k2 >= 0) res += x[k2] - x[k], reslow += low[k2] - low[k], others--;
+      r[k] = (res - others * x[k]) + (reslow - others * low[k]);
       }
     }
   }
