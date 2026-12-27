@@ -1,4 +1,5 @@
 // solving the linear systems for the harmonic coordinates
+// (not a part of the original newconformist; see CHANGES.md)
 //
 // Every inner point has at most 4 neighbors, and its value is the average of theirs
 // (missing neighbors are not counted, and crossing the cut of a ring adds +1 or -1).

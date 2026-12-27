@@ -1,4 +1,5 @@
 // solving the linear systems with the conjugate gradient method, preconditioned by multigrid
+// (not a part of the original newconformist; see CHANGES.md)
 //
 // The points in every 2x2 block are merged into one point of a coarser grid, and so on, until
 // the system is very small. Only the points which are connected inside the block are merged: if two

@@ -1,4 +1,5 @@
 // using the GPU, via OpenCL (CAP_OPENCL) or CUDA (CAP_CUDA)
+// (not a part of the original newconformist; see CHANGES.md)
 
 #if CAP_OPENCL
 #define CL_TARGET_OPENCL_VERSION 120

@@ -15,6 +15,9 @@
     along with this program.  If not, see <http://www.gnu.org/licenses/>.
 */
 
+// Modified in 2026: other solvers, GPU support, more precision, and new options. See CHANGES.md for the list of
+// differences from the original version.
+
 #ifndef CAP_GD
 #define CAP_GD 1
 #endif

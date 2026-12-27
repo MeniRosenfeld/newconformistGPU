@@ -1,5 +1,6 @@
 // The code executed on the GPU. This is included in gpu.cpp as a string, and compiled when the
 // program is run, as either OpenCL C or CUDA C++; the macros below hide the differences.
+// (not a part of the original newconformist; see CHANGES.md)
 // Every kernel is executed for k = 0..n-1, where n is its first parameter.
 R"KERNELS(
 #ifdef USE_CUDA

@@ -1,4 +1,9 @@
 # newconformist
+
+> **This is a fork.** Newconformist was created by Zeno Rogue; the original project is [here](https://github.com/zenorogue/newconformist). This version adds
+> faster solvers, optional GPU support, and a Bad Apple maker which works with videos of any size. See [Additions in this fork](#additions-in-this-fork); everything else below is the
+> original description.
+
 Conformally map the hyperbolic plane to arbitrary shapes. See [our Bridges 2019 paper](https://archive.bridgesmathart.org/2019/bridges2019-91.html) for a full exposition.
 See also [our interactive Web-based explorable explanation](http://www.roguetemple.com/z/sims/nconf/) to understand the core ideas better.
 
@@ -11,6 +16,24 @@ See also [our interactive Web-based explorable explanation](http://www.roguetemp
 [(twitter link)](https://twitter.com/ZenoRogue/status/998967789510643712) [(animated version on YouTube)](https://www.youtube.com/watch?v=vxF8lwa0z3I)
 
 ![forked shape](http://roguetemple.com/z/newconformist/triskele-textured.png)
+
+# Additions in this fork
+
+This is the only section of this file which is not a part of the original project. All the original options, map files and the normal build (`make nconf`) still work.
+
+| Document | Contents |
+|---|---|
+| [docs/bad-apple.md](docs/bad-apple.md) | making a hyperbolic version of Bad Apple, or of any other black and white video: a guide, and all the options |
+| [docs/solvers.md](docs/solvers.md) | computing the mappings faster, also of still images: multigrid, CHOLMOD, and the GPU (OpenCL or CUDA) |
+| [CHANGES.md](CHANGES.md) | what exactly is different than in the original, for its author and other developers |
+
+In short:
+
+* `-solver multigrid` computes the mappings much faster than Gaussian elimination, without any new dependencies.
+* `make nconf-opencl` or `make nconf-cuda`, and then `-solver gpu`, uses the GPU. This is optional, and the normal build does not need it.
+* `-edge-boundary` reduces the distortion in long narrow branches, and images far from the main path are more precise.
+* The Bad Apple maker accepts videos of any size, frame rate and length, and can avoid visible cuts without the image jumping between frames.
+* `make-tiling.py` creates patterns with regular hexagons and heptagons.
 
 # Quick References
 
@@ -194,55 +217,6 @@ projection. See [here](https://twitter.com/ZenoRogue/status/1145454607298174981)
 
 `-cheetah`, `-excheetah`: an experiment with shape changing (undocumented). See [here](https://twitter.com/ZenoRogue/status/1096097650057846785).
 
-# Faster mapping
-
-`make nconf-cholmod` builds a version which solves the equations with CHOLMOD (from [SuiteSparse](https://github.com/DrTimothyAldenDavis/SuiteSparse); `libsuitesparse-dev`
-in Debian and Ubuntu) instead of the simple Gaussian elimination described above. This is much faster for large images, and more accurate. The BLAS library should be told to use a single
-thread, e.g., with `OPENBLAS_NUM_THREADS=1`; run several processes in parallel instead.
-
-`make nconf-opencl` or `make nconf-cuda` builds a version which can use the GPU, with `-solver gpu`. All the mappings can be computed this way, and the Bad Apple maker also aligns
-and draws the frames on the GPU. The OpenCL version needs only the driver and `ocl-icd-opencl-dev`, and is not limited to NVIDIA. The CUDA version needs the CUDA Toolkit (set `CUDA_PATH` if it
-is not in `/usr/local/cuda`); it is the one to use in WSL2, where NVIDIA usually does not provide OpenCL. The GPU has to support double precision. The normal build does not need any of this.
-
-`-gpu-device <number>`: use another GPU (default: 0).
-
-`-solver <builtin|multigrid|cholmod|gpu>`: choose the solver. The `multigrid` solver is about as fast as `cholmod` for large images, uses less memory, and is available in every build.
-
-`tests/shapes.sh` and `tests/compare_maps.py` can be used to compare the results.
-
-# Bad Apple
-
-`-badapple-in <video> <width> <height> <frame rate>`: use the given video as the input. The size has to be the actual size of the video. By default, `../bad-apple.mkv`, 480x360, 30 FPS.
-
-`-badapple-scale <factor>`: the output is larger than the input by this factor.
-
-`-badapple-cut <pixels>`: the width of the lines cutting the regions into simpler ones (default: 3 pixels at the height of 360, more in larger outputs).
-
-`-badapple-cut-ratio <ratio>`: a region is cut if going around it is this many times longer than the cut. The default is 20; use a larger number to get fewer cuts. Regions with holes
-are always cut, and so are the ones with branches so long that the computations would not be precise enough. Using `-edge-boundary` is recommended with large values.
-
-`-badapple-soft-cut-ratio <ratio>`: (needs `-solver gpu`) use this together with a large `-badapple-cut-ratio`, so that large regions are not cut, but the image still does not jump between frames.
-A single map cannot follow all of a large region when its shape changes. So, the region is divided into parts in its narrow passages (chosen like the cuts above, but with this ratio), every part is moved in
-the way which matches the previous frame, and the tiles in the passages are bent a bit so that the image remains continuous. 8 is a good value; larger = fewer parts, but more movement,
-and values below 6 bend the image in visible places. This works best with images having the symmetries of the {7,3} tiling, such as the ones created by `make-tiling.py`.
-
-`-badapple-min-region <pixels>`: smaller regions are not mapped (default: 100 pixels at the height of 360, more in larger outputs).
-
-`-badapple-min-speck <pixels>`: smaller specks are ignored, i.e., they are covered by the region around them (default: 4 pixels at the height of 360, more in larger outputs). Compressed videos
-often have such specks close to the edges, and every one would need a cut.
-
-`-badapple-encode <options>`: the options of ffmpeg used when creating the output (default: `"-pix_fmt yuv420p -codec:v libx264"`).
-
-`-badapple-load-state <file>`, `-badapple-save-state <file>`: to render an animation in parts without a jump between them, save the state after each part, and load it before the next one.
-
-`badapple-render.sh <nconf binary> <video> <directory> [options]` renders a long video in parts, and continues after the last finished part if it was interrupted.
-
-`make-tiling.py` creates patterns with regular hexagons and heptagons, which can be used by the Bad Apple maker or with `-zebra` (needs NumPy and Pillow).
-
-`-badapple-nopng`: do not save every frame as `testing*.png`, just create the video.
-
-`-badapple-i <from> <to> <output.mp4>`: render the frames from `<from>` to `<to>-1`. The files `badapple-black.png` and `badapple-white.png` are the patterns, in the Poincaré disk model.
-
 # Obsolete commands
 
 These commands come from earlier versions of Newconformist. It is better to use the commands above.
@@ -255,8 +229,6 @@ The points A and B are the points on the boundary closest to the given coordinat
 Coordinates are given relative to the original image, i.e., before scaling and adding margins.
 
 `-sb <file>`: save the current boundaries in text format. (*) No way to load this format.
-
-`-edge-boundary`: (before computing the mapping) assume that the boundary is at the edges of pixels when computing both coordinates. This reduces the distortion in long narrow branches.
 
 `-cm`: compute the mapping.
 

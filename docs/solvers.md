@@ -1,0 +1,73 @@
+# Faster mapping: solvers and the GPU
+
+*Everything described here is an addition of this fork, except the `builtin` solver.*
+
+To find a mapping, newconformist has to solve a system of linear equations with one unknown per pixel (see "Algorithm" in the [README](../README.md)). The original program uses Gaussian elimination,
+which becomes slow for large images. This fork adds three other ways to solve the same equations. They are chosen with
+
+`-solver <builtin|multigrid|cholmod|gpu>`
+
+which should be given before the options which compute the mapping (`-cm`, `-mapat`, `-mapall`, `-badapple-i`...). For example:
+
+```bash
+make nconf
+./nconf -solver multigrid -mim shape.png -mapall -sma shape.maps
+```
+
+| Solver | Origin | Build with | Notes |
+|---|---|---|---|
+| `builtin` | original | `make nconf` | Gaussian elimination. The default. |
+| `multigrid` | added | `make nconf` | Needs no additional libraries. The easiest way to get faster mapping. |
+| `cholmod` | added | `make nconf-cholmod` | A direct sparse solver from [SuiteSparse](https://github.com/DrTimothyAldenDavis/SuiteSparse) (`libsuitesparse-dev` in Debian and Ubuntu). The default in this build. |
+| `gpu` | added | `make nconf-opencl` or `make nconf-cuda` | The same method as `multigrid`, on a graphics card. |
+
+Every build contains `builtin` and `multigrid`. The saved map files have the same format in all cases, also the same as in the original program.
+
+As an example, mapping a 600x600 square (360,000 unknowns) with a single CPU thread took 76 seconds with `builtin`, 2.7 seconds with `multigrid`, and 1.8 seconds with `cholmod`; `multigrid` used the least memory. The difference
+grows with the size of the image. Long and narrow shapes are much easier for `builtin` than squares.
+
+With `cholmod`, tell the BLAS library to use a single thread, e.g., with `OPENBLAS_NUM_THREADS=1`; if there is more to do, run several processes in parallel instead.
+
+## Using the GPU
+
+The GPU has to support double precision. There are two versions, made from the same source:
+
+* **OpenCL**: `make nconf-opencl`. Not limited to NVIDIA. Needs the graphics driver and `ocl-icd-opencl-dev`.
+* **CUDA**: `make nconf-cuda`. NVIDIA only. Needs the CUDA Toolkit; if it is not in `/usr/local/cuda`, use `make nconf-cuda CUDA_PATH=<directory>`. This is the version to use in WSL2 (Linux inside Windows), where
+  NVIDIA usually does not provide OpenCL. See the [Bad Apple guide](bad-apple.md#windows) for the installation steps.
+
+`-gpu-device <number>` chooses another graphics card (default: 0). The name of the one which is used is printed at the start.
+
+What is done on the GPU:
+
+| | Mapping | Finding how to move the image | Drawing |
+|---|---|---|---|
+| Still images (`-mapat`, `-mapall`, `-export`...) | GPU | not needed | CPU |
+| Bad Apple maker (`-badapple-i`) | GPU | GPU | GPU |
+
+Expect about 200 bytes of GPU memory and 300 bytes of normal memory per mapped pixel, and time proportional to the number of pixels.
+
+## Precision
+
+* `-edge-boundary` (added; give it before computing the mapping) puts the boundary at the edges of pixels for both coordinates. In the original equations, a limb which is *w* pixels wide has width *w* for X, but *w*+1
+  for Y, so the image is more and more distorted as we go deeper into a narrow branch. This is off by default, so that the results stay the same as in the original.
+* Points far away from the main path (in the hyperbolic distance) need more digits: every unit of the distance costs a factor of *e*. The added solvers compute additional digits when necessary. The CPU version draws correctly
+  up to about 33 units, and the GPU version of the Bad Apple maker up to about 50. With the `builtin` solver, points farther than about 20 units are not reliable.
+
+## Testing
+
+`tests/shapes.sh <nconf binary> <output directory> [options]` maps a set of shapes, and `tests/compare_maps.py <map file> <map file>` tells how different two results are, as distances in the hyperbolic plane. For example:
+
+```bash
+tests/shapes.sh ./nconf /tmp/a
+tests/shapes.sh ./nconf /tmp/b -solver multigrid
+tests/compare_maps.py /tmp/a/ring.maps /tmp/b/ring.maps
+```
+
+## For developers
+
+* `solver.cpp` puts the equations in a symmetric form shared by X and Y (`stencil_system`). A solver is a class with a small interface (`solver_backend`), which knows nothing about shapes or images.
+* The added solvers do not support `pretty_borders` (which can be set only in the code); `builtin` is used then.
+* `multigrid.cpp` contains the conjugate gradient method, preconditioned by multigrid. The coarse grids do not connect limbs which are separated by a thin gap.
+* `gpu.cpp` runs the same method on the GPU. The preconditioner works in single precision, the rest in double precision, and the final result is a sum of two doubles, since GPUs have no `long double`.
+* `gpu_kernels.cpp` is the code executed on the GPU. It is compiled when the program starts, as OpenCL C or CUDA C++; a few macros at the top hide the differences.

@@ -2,6 +2,10 @@
 // the orig video: https://www.youtube.com/watch?v=P9EZy8ZzlVU
 // making of: https://www.youtube.com/watch?v=NGixk6jVVNM
 
+// The original version worked only with the video above. Other inputs, the GPU version, soft cuts, and the options
+// other than -badapple-i, -seg, -seg-info, -scale, -flags and -states were added in 2026; see CHANGES.md and
+// docs/bad-apple.md.
+
 // to render all segments in parallel: (you need ../bad-apple.mkv of size 480x360, 6572 frames)
 // for s in {0..17}
 // do ./nconf -badapple-flags 4 -badapple-seg $s &
