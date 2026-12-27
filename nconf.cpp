@@ -32,6 +32,17 @@
 #define CAP_CHOLMOD 0
 #endif
 
+// use the GPU, with one of these
+#ifndef CAP_OPENCL
+#define CAP_OPENCL 0
+#endif
+
+#ifndef CAP_CUDA
+#define CAP_CUDA 0
+#endif
+
+#define CAP_GPU (CAP_OPENCL || CAP_CUDA)
+
 #include "graph2.h"
 #include <unistd.h>
 #include <unordered_map>
@@ -44,6 +55,7 @@
 #include <algorithm>
 #include <functional>
 #include <queue>
+#include <deque>
 #include <complex>
 
 namespace nconf {
@@ -250,7 +262,7 @@ void createb_rectangle() {
 // the starting direction, split the rest of the boundary to
 // top and bottom.
 
-void split_boundary(pointmap& ptmap, ipoint axy, ipoint bxy, int d) {
+template<class Map> void split_boundary(Map& ptmap, ipoint axy, ipoint bxy, int d) {
 
   ptmap[axy].type = ptype::left_inf;
 
@@ -278,9 +290,11 @@ ld hypot(ipoint a) { return std::hypot(a.x, a.y); }
 // find the point on the boundary nearest to cxy
 
 
-vector<tuple<ipoint, int>> all_boundary(pointmap& ptmap) {
+// (if there is a hint that it is in the given rectangle, look only there)
+
+template<class Map> vector<tuple<ipoint, int>> all_boundary(Map& ptmap, ipoint lo = ipoint(0, 0), ipoint hi = ipoint(1<<30, 1<<30)) {
   vector<tuple<ipoint, int>> res;
-  for(int y=1; y<SY-1; y++) for(int x=0; x<SX-1; x++) {
+  for(int y=max(1, lo.y); y<min(SY-1, hi.y+1); y++) for(int x=max(0, lo.x); x<min(SX-1, hi.x+1); x++) {
     ipoint xy(x, y);
     for(int d=0; d<4; d++)
       if(ptmap[xy].type == ptype::outside && ptmap[xy + dv[d]].type == ptype::inside)
@@ -791,6 +805,9 @@ int draw_each = 100;
 
 #include "solver.cpp"
 #include "multigrid.cpp"
+#if CAP_GPU
+#include "gpu.cpp"
+#endif
 
 namespace nconf {
 
@@ -802,6 +819,14 @@ void computemap(pointmap& ptmap) {
     computemap_sparse(ptmap, backend);
     return;
     }
+  #if CAP_GPU
+  if(solver == solver_type::gpu && !pretty_borders) {
+    // keep it, to reuse the memory
+    static gpu::backend *backend = new gpu::backend;
+    computemap_sparse(ptmap, *backend);
+    return;
+    }
+  #endif
   #if CAP_CHOLMOD
   if(solver == solver_type::cholmod && !pretty_borders) {
     cholmod_backend backend;
@@ -1643,6 +1668,9 @@ int main(int argc, char **argv) {
     else if(s == "-qd") draw_progress = false;
     else if(s == "-edge-boundary") edge_boundary = true;
     else if(s == "-solver") set_solver(next_arg());
+    #if CAP_GPU
+    else if(s == "-gpu-device") gpu::device_id = atoi(next_arg());
+    #endif
     else if(s == "-cm") computemap(pts);
     else if(s == "-sm") savemap(next_arg());
     else if(s == "-sma") save_all_maps(next_arg());

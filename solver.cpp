@@ -35,36 +35,34 @@ struct solver_backend {
   virtual void factorize(const stencil_system& sys, int i) = 0;
   // solve for the given right hand side, using the last factorization
   virtual void solve(const vector<double>& rhs, vector<double>& x) = 0;
+  // solve for X (0) or Y (1), as precisely as possible
+  virtual void solve_precisely(const stencil_system& sys, int i, vector<ld>& x);
   };
 
-// Number the unknowns and list the equations. This has to agree with build_equations.
+// The known value of Y in a point which is neither inner nor in the boundary.
+ld known_y(const datapoint& p) { return p.x[1]; }
 
-void build_system(pointmap& ptmap, stencil_system& sys) {
-  vector2<int> ids;
-  ids.resize2(SX, SY);
-  
-  for(int y=0; y<SY; y++)
-  for(int x=0; x<SX; x++) {
-    ids[y][x] = -1;
+// Number the unknowns in the given rectangle, and list the equations, adding them to the ones already
+// in sys. This has to agree with build_equations. The array ids is used temporarily.
+
+template<class Map> void add_to_system(Map& ptmap, vector2<int>& ids, stencil_system& sys, ipoint lo, ipoint hi) {
+  int first = size(sys.points);
+  for(int y=lo.y; y<=hi.y; y++)
+  for(int x=lo.x; x<=hi.x; x++)
     if(inner(ptmap[y][x].type)) ids[y][x] = size(sys.points), sys.points.emplace_back(x, y);
-    }
   
   int N = size(sys.points);
   sys.nei.resize(N);
   for(int i: {0, 1}) sys.diag[i].resize(N), sys.rhs[i].resize(N);
   
-  // for X: is any value known in the connected component of k
-  vector<char> visited(N, false);
-  vector<int> component;
-  
-  for(int k=0; k<N; k++) {
+  for(int k=first; k<N; k++) {
     auto xy = sys.points[k];
     auto type = ptmap[xy].type;
     int xp = 0, yp = 0, bw = edge_boundary ? 2 : 1;
     ld bx = 0, by = 0;
     for(int d=0; d<4; d++) {
       auto& p2 = ptmap[xy + dv[d]];
-      sys.nei[k][d] = ids[xy + dv[d]];
+      sys.nei[k][d] = inner(p2.type) ? ids[xy + dv[d]] : -1;
       if(inner(p2.type) || infinitary(p2.type)) xp++;
       if(p2.type == ptype::right_inf) bx += 1;
       if(type == ptype::inside_left_up && p2.type == ptype::inside_left_down) bx += 1;
@@ -72,14 +70,23 @@ void build_system(pointmap& ptmap, stencil_system& sys) {
       yp += (p2.type == ptype::top || p2.type == ptype::bottom || infinitary(p2.type)) ? bw : 1;
       if(p2.type == ptype::bottom) by += bw;
       else if(infinitary(p2.type)) by += bw * .5;
-      else if(p2.type != ptype::top && !inner(p2.type)) by += p2.x[1];
+      else if(p2.type != ptype::top && !inner(p2.type)) by += known_y(p2);
       }
     sys.diag[0][k] = xp; sys.rhs[0][k] = bx;
     sys.diag[1][k] = yp; sys.rhs[1][k] = by;
     }
+  }
+
+void build_system(pointmap& ptmap, stencil_system& sys) {
+  vector2<int> ids;
+  ids.resize2(SX, SY);
+  add_to_system(ptmap, ids, sys, ipoint(0, 0), ipoint(SX-1, SY-1));
+  int N = size(sys.points);
 
   // X is determined only up to a constant in components not touching left_inf or right_inf
   // (e.g., in rings), so set it to 0 at one point
+  vector<char> visited(N, false);
+  vector<int> component;
   for(int s=0; s<N; s++) if(!visited[s]) {
     component = {s}; visited[s] = true;
     bool known = false;
@@ -226,7 +233,7 @@ struct cholmod_backend : solver_backend {
   };
 #endif
 
-enum class solver_type { builtin, multigrid, cholmod };
+enum class solver_type { builtin, multigrid, cholmod, gpu };
 
 #if CAP_CHOLMOD
 solver_type solver = solver_type::cholmod;
@@ -237,6 +244,9 @@ solver_type solver = solver_type::builtin;
 void set_solver(const string& s) {
   if(s == "builtin") solver = solver_type::builtin;
   else if(s == "multigrid") solver = solver_type::multigrid;
+  #if CAP_GPU
+  else if(s == "gpu") solver = solver_type::gpu;
+  #endif
   #if CAP_CHOLMOD
   else if(s == "cholmod") solver = solver_type::cholmod;
   #endif
@@ -282,6 +292,11 @@ void refined_solve(solver_backend& backend, const stencil_system& sys, int i, ve
     }
   }
 
+void solver_backend::solve_precisely(const stencil_system& sys, int i, vector<ld>& x) {
+  factorize(sys, i);
+  refined_solve(*this, sys, i, x);
+  }
+
 void computemap_sparse(pointmap& ptmap, solver_backend& backend) {
   auto start = std::chrono::steady_clock::now();
   auto report = [&] (const char *what) {
@@ -299,9 +314,7 @@ void computemap_sparse(pointmap& ptmap, solver_backend& backend) {
   report("analysis");
   vector<ld> x;
   for(int i: {0, 1}) {
-    backend.factorize(sys, i);
-    report("factorization");
-    refined_solve(backend, sys, i, x);
+    backend.solve_precisely(sys, i, x);
     report("solution");
     for(int k=0; k<isize(x); k++) ptmap[sys.points[k]].x[i] = x[k];
     }

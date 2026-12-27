@@ -1,3 +1,5 @@
 nconf
 nconf-cholmod
+nconf-opencl
+nconf-cuda
 nconf-debug

@@ -1,0 +1,561 @@
+// using the GPU, via OpenCL (CAP_OPENCL) or CUDA (CAP_CUDA)
+
+#if CAP_OPENCL
+#define CL_TARGET_OPENCL_VERSION 120
+#include <CL/cl.h>
+#elif CAP_CUDA
+#include <cuda.h>
+#include <nvrtc.h>
+#endif
+
+namespace nconf {
+
+namespace gpu {
+
+const char *kernel_source =
+#include "gpu_kernels.cpp"
+;
+
+int device_id = 0;
+bool initialized;
+
+// --- the parts which are different in OpenCL and CUDA ---
+
+#if CAP_OPENCL
+
+typedef cl_mem handle;
+typedef cl_kernel kernel;
+
+cl_context context;
+cl_command_queue queue;
+cl_program program;
+
+void check(cl_int err, const string& what) {
+  if(err != CL_SUCCESS) die("OpenCL error " + std::to_string(err) + " in " + what);
+  }
+
+void init_device() {
+  cl_uint qty = 0;
+  clGetPlatformIDs(0, nullptr, &qty);
+  vector<cl_platform_id> platforms(qty);
+  if(qty) check(clGetPlatformIDs(qty, platforms.data(), nullptr), "clGetPlatformIDs");
+  
+  // GPUs go first
+  vector<cl_device_id> devices;
+  for(cl_device_type type: { CL_DEVICE_TYPE_GPU, CL_DEVICE_TYPE_ACCELERATOR, CL_DEVICE_TYPE_CPU }) for(auto p: platforms) {
+    cl_uint dq = 0;
+    if(clGetDeviceIDs(p, type, 0, nullptr, &dq) != CL_SUCCESS || !dq) continue;
+    auto at = devices.size();
+    devices.resize(at + dq);
+    check(clGetDeviceIDs(p, type, dq, &devices[at], nullptr), "clGetDeviceIDs");
+    }
+  if(devices.empty()) die("no OpenCL devices found");
+  if(device_id < 0 || device_id >= isize(devices)) die("there are only " + std::to_string(devices.size()) + " OpenCL devices");
+  auto device = devices[device_id];
+  
+  char name[256] = "";
+  clGetDeviceInfo(device, CL_DEVICE_NAME, sizeof(name), name, nullptr);
+  printf("OpenCL device: %s\n", name);
+  cl_device_fp_config fp = 0;
+  clGetDeviceInfo(device, CL_DEVICE_DOUBLE_FP_CONFIG, sizeof(fp), &fp, nullptr);
+  if(!fp) die("this device does not support double precision");
+
+  cl_int err;
+  context = clCreateContext(nullptr, 1, &device, nullptr, nullptr, &err); check(err, "clCreateContext");
+  queue = clCreateCommandQueue(context, device, 0, &err); check(err, "clCreateCommandQueue");
+  program = clCreateProgramWithSource(context, 1, &kernel_source, nullptr, &err); check(err, "clCreateProgramWithSource");
+  if(clBuildProgram(program, 1, &device, "-cl-std=CL1.2", nullptr, nullptr) != CL_SUCCESS) {
+    size_t len = 0;
+    clGetProgramBuildInfo(program, device, CL_PROGRAM_BUILD_LOG, 0, nullptr, &len);
+    string log(len, ' ');
+    clGetProgramBuildInfo(program, device, CL_PROGRAM_BUILD_LOG, len, &log[0], nullptr);
+    die("cannot compile the GPU code:\n" + log);
+    }
+  }
+
+kernel find_kernel(const string& name) {
+  cl_int err;
+  auto res = clCreateKernel(program, name.c_str(), &err);
+  check(err, "clCreateKernel " + name);
+  return res;
+  }
+
+handle allocate(size_t bytes) {
+  cl_int err;
+  auto res = clCreateBuffer(context, CL_MEM_READ_WRITE, bytes, nullptr, &err);
+  check(err, "clCreateBuffer of size " + std::to_string(bytes));
+  return res;
+  }
+
+void release(handle h) { clReleaseMemObject(h); }
+
+void write(handle h, const void *data, size_t bytes) {
+  check(clEnqueueWriteBuffer(queue, h, CL_TRUE, 0, bytes, data, 0, nullptr, nullptr), "clEnqueueWriteBuffer");
+  }
+
+void read(handle h, void *data, size_t bytes) {
+  check(clEnqueueReadBuffer(queue, h, CL_TRUE, 0, bytes, data, 0, nullptr, nullptr), "clEnqueueReadBuffer");
+  }
+
+void launch(kernel k, const char *name, int n, const vector<pair<const void*, size_t>>& args) {
+  for(int i=0; i<isize(args); i++)
+    check(clSetKernelArg(k, i, args[i].second, args[i].first), string("clSetKernelArg ") + std::to_string(i) + " of " + name);
+  size_t local = 64, global = (n + local - 1) / local * local;
+  check(clEnqueueNDRangeKernel(queue, k, 1, nullptr, &global, &local, 0, nullptr, nullptr), name);
+  }
+
+#elif CAP_CUDA
+
+typedef CUdeviceptr handle;
+typedef CUfunction kernel;
+
+CUcontext context;
+CUmodule module;
+
+void check(CUresult err, const string& what) {
+  if(err == CUDA_SUCCESS) return;
+  const char *s = nullptr;
+  cuGetErrorString(err, &s);
+  die("CUDA error " + std::to_string(int(err)) + " in " + what + ": " + (s ? s : "?"));
+  }
+
+void init_device() {
+  check(cuInit(0), "cuInit");
+  CUdevice device;
+  check(cuDeviceGet(&device, device_id), "cuDeviceGet");
+  char name[256] = "";
+  cuDeviceGetName(name, sizeof(name), device);
+  printf("CUDA device: %s\n", name);
+  check(cuDevicePrimaryCtxRetain(&context, device), "cuDevicePrimaryCtxRetain");
+  check(cuCtxSetCurrent(context), "cuCtxSetCurrent");
+  
+  nvrtcProgram prog;
+  if(nvrtcCreateProgram(&prog, kernel_source, "gpu_kernels.cpp", 0, nullptr, nullptr) != NVRTC_SUCCESS) die("nvrtcCreateProgram failed");
+  const char *options[] = { "-DUSE_CUDA", "--std=c++14" };
+  if(nvrtcCompileProgram(prog, 2, options) != NVRTC_SUCCESS) {
+    size_t len = 0;
+    nvrtcGetProgramLogSize(prog, &len);
+    string log(len, ' ');
+    nvrtcGetProgramLog(prog, &log[0]);
+    die("cannot compile the GPU code:\n" + log);
+    }
+  size_t len = 0;
+  nvrtcGetPTXSize(prog, &len);
+  string ptx(len, ' ');
+  nvrtcGetPTX(prog, &ptx[0]);
+  nvrtcDestroyProgram(&prog);
+  check(cuModuleLoadData(&module, ptx.c_str()), "cuModuleLoadData");
+  }
+
+kernel find_kernel(const string& name) {
+  kernel res;
+  check(cuModuleGetFunction(&res, module, name.c_str()), "cuModuleGetFunction " + name);
+  return res;
+  }
+
+handle allocate(size_t bytes) {
+  handle res;
+  check(cuMemAlloc(&res, bytes), "cuMemAlloc of size " + std::to_string(bytes));
+  return res;
+  }
+
+void release(handle h) { cuMemFree(h); }
+
+void write(handle h, const void *data, size_t bytes) { check(cuMemcpyHtoD(h, data, bytes), "cuMemcpyHtoD"); }
+void read(handle h, void *data, size_t bytes) { check(cuMemcpyDtoH(data, h, bytes), "cuMemcpyDtoH"); }
+
+void launch(kernel k, const char *name, int n, const vector<pair<const void*, size_t>>& args) {
+  vector<void*> params;
+  for(auto& a: args) params.push_back((void*) a.first);
+  int local = 64;
+  check(cuLaunchKernel(k, (n + local - 1) / local, 1, 1, local, 1, 1, 0, nullptr, params.data(), nullptr), name);
+  }
+
+#endif
+
+// --- common ---
+
+void init() {
+  if(initialized) return;
+  initialized = true;
+  init_device();
+  }
+
+// an array in the memory of the GPU; the memory is reused when the size changes
+struct buffer {
+  handle h;
+  size_t capacity = 0;
+  buffer() {}
+  buffer(const buffer&) = delete;
+  void operator = (const buffer&) = delete;
+  ~buffer() { if(capacity) release(h); }
+  
+  void need(size_t bytes) {
+    // zero-sized buffers are not allowed
+    if(!bytes) bytes = 8;
+    if(bytes <= capacity) return;
+    if(capacity) release(h);
+    capacity = 0;
+    h = allocate(bytes);
+    capacity = bytes;
+    }
+  
+  template<class T> void upload(const T *data, size_t qty) { need(qty * sizeof(T)); if(qty) write(h, data, qty * sizeof(T)); }
+  template<class T> void upload(const vector<T>& v) { upload(v.data(), v.size()); }
+  template<class T> void download(T *data, size_t qty) { if(qty) read(h, data, qty * sizeof(T)); }
+  template<class T> void download(vector<T>& v) { download(v.data(), v.size()); }
+  };
+
+pair<const void*, size_t> argument(const buffer& b) { return {&b.h, sizeof(b.h)}; }
+pair<const void*, size_t> argument(const int& i) { return {&i, sizeof(i)}; }
+pair<const void*, size_t> argument(const float& i) { return {&i, sizeof(i)}; }
+pair<const void*, size_t> argument(const double& i) { return {&i, sizeof(i)}; }
+
+// execute the given kernel for 0..n-1; the types of the arguments have to match exactly
+template<class... T> void run(const char *name, int n, const T&... args) {
+  static std::map<string, kernel> kernels;
+  if(!n) return;
+  if(!kernels.count(name)) kernels[name] = find_kernel(name);
+  launch(kernels[name], name, n, { argument(n), argument(args)... });
+  }
+
+// --- solving the equations ---
+
+struct multigrid_solver {
+
+  struct level { buffer nei, weight, extra[2], inv[2], parent, child_start, child, x[2], b, d, r; int current; };
+
+  mg_hierarchy mg;
+  std::deque<level> levels;
+  int N;
+  // from this level on, everything is so small that the CPU is faster
+  int host_level;
+  
+  buffer diag[2], rhs[2], hi[2], lo[2], p, q, r, dx, partial, partial2;
+  
+  void prepare(const stencil_system& sys) {
+    init();
+    N = size(sys.nei);
+    mg.build(sys);
+    host_level = 1;
+    while(host_level < isize(mg.levels) - 1 && mg.levels[host_level].n > 2000) host_level++;
+    if(host_level >= isize(mg.levels)) host_level = isize(mg.levels) - 1;
+    
+    while(isize(levels) <= host_level) levels.emplace_back();
+    for(int l=0; l<=host_level; l++) {
+      auto& L = mg.levels[l];
+      auto& G = levels[l];
+      if(l) G.child_start.upload(L.child_start), G.child.upload(L.child);
+      size_t bytes = L.n * sizeof(float);
+      G.b.need(bytes); G.x[0].need(bytes);
+      if(l == host_level && l) break;
+      G.nei.upload(L.nei); G.weight.upload(L.weight);
+      G.parent.upload(L.parent);
+      for(int i: {0, 1}) G.extra[i].upload(L.extra[i]), G.inv[i].upload(L.inv[i]);
+      G.x[1].need(bytes); G.d.need(bytes); G.r.need(bytes);
+      }
+    
+    vector<float> fdiag(N);
+    vector<double> drhs(N);
+    for(int i: {0, 1}) {
+      for(int k=0; k<N; k++) fdiag[k] = sys.diag[i][k], drhs[k] = sys.rhs[i][k];
+      diag[i].upload(fdiag); rhs[i].upload(drhs);
+      hi[i].need(N * sizeof(double)); lo[i].need(N * sizeof(double));
+      }
+    for(auto b: {&p, &q, &r, &dx}) b->need(N * sizeof(double));
+    }
+  
+  void smooth(int l, int i, bool zero) {
+    const float hi = 2, lo = hi / mg_ratio, mid = (hi + lo) / 2, sigma = (hi + lo) / (hi - lo);
+    float rho = 1 / sigma;
+    auto& L = mg.levels[l];
+    auto& G = levels[l];
+    for(int m=0; m<mg_smoothing; m++) {
+      float da = 0, ra = 1 / mid;
+      if(m) { float rho1 = 1 / (2 * sigma - rho); da = rho * rho1; ra = 4 * rho1 / (hi - lo); rho = rho1; }
+      if(zero && !m) {
+        G.current = 0;
+        run("smooth_first", L.n, G.inv[i], G.b, G.d, G.x[0], ra);
+        }
+      else {
+        run("smooth", L.n, L.width, int(l == 0), G.nei, G.weight, G.extra[i], G.inv[i], G.x[G.current], G.b, G.d, G.x[!G.current], da, ra);
+        G.current = !G.current;
+        }
+      }
+    }
+  
+  void cycle(int l, int i) {
+    auto& L = mg.levels[l];
+    auto& G = levels[l];
+    if(l == host_level) {
+      if(isize(mg.temp) < isize(mg.levels)) mg.temp.resize(mg.levels.size());
+      auto& w = mg.temp[l];
+      w.b.resize(L.n);
+      G.b.download(w.b);
+      mg.cycle(l, i);
+      G.x[0].upload(w.x);
+      G.current = 0;
+      return;
+      }
+    smooth(l, i, true);
+    run("residual", L.n, L.width, int(l == 0), G.nei, G.weight, G.extra[i], G.x[G.current], G.b, G.r);
+    auto& C = levels[l+1];
+    run("restrict_to", mg.levels[l+1].n, C.child_start, C.child, G.r, C.b);
+    cycle(l+1, i);
+    run("prolong_from", L.n, G.parent, C.x[C.current], G.x[G.current]);
+    smooth(l, i, false);
+    }
+  
+  const int parts = 1 << 16, parts2 = 1 << 8;
+  
+  // the sum of the partial results computed by the given kernel
+  template<class... T> double total(const char *kernel, const T&... args) {
+    partial.need(parts * sizeof(double)); partial2.need(parts2 * sizeof(double));
+    int m = min(parts, N), m2 = min(parts2, m);
+    run(kernel, m, N, args..., partial);
+    run("partial_sum", m2, m, partial, partial2);
+    vector<double> res(m2);
+    partial2.download(res);
+    double sum = 0;
+    for(double d: res) sum += d;
+    return sum;
+    }
+  
+  double largest(const buffer& b) {
+    partial.need(parts * sizeof(double));
+    vector<double> res(min(parts, N));
+    run("partial_max", size(res), N, b, partial);
+    partial.download(res);
+    double best = 0;
+    for(double d: res) if(!(d <= best)) best = d;
+    return best;
+    }
+  
+  // solve for the right hand side in r, up to the given relative error; the result is in dx
+  void approximate(int i, double precision) {
+    run("clear", N, dx);
+    double start = total("dot_product", r, r);
+    if(!(start > 0)) return;
+    double scale = 1 / sqrt(start), now = start, rz = 0;
+    int iter = 0;
+    while(now > start * precision * precision) {
+      if(iter == 300) { printf("warning: multigrid does not converge\n"); break; }
+      run("cg_rhs", N, r, levels[0].b, scale);
+      cycle(0, i);
+      auto& z = levels[0].x[levels[0].current];
+      double rz1 = total("dot_product_float", r, z);
+      double beta = iter ? rz1 / rz : 0; rz = rz1;
+      run("cg_direction", N, z, p, beta);
+      run("cg_apply", N, levels[0].nei, diag[i], p, q);
+      double alpha = rz / total("dot_product", p, q);
+      run("cg_step", N, alpha, p, q, dx, r);
+      now = total("dot_product", r, r);
+      iter++;
+      }
+    iterations += iter;
+    }
+  
+  int iterations;
+  
+  // solve for X (i=0) or Y (i=1); the result is hi[i] + lo[i], up to the given absolute error
+  // if 'improve' is set, start with the current values
+  void solve(int i, double precision, bool improve = false) {
+    const double step = 1e-10;
+    iterations = 0;
+    if(!improve) {
+      run("clear", N, hi[i]);
+      run("clear", N, lo[i]);
+      }
+    for(int iter=0; iter<6; iter++) {
+      run("exact_residual", N, levels[0].nei, diag[i], rhs[i], hi[i], lo[i], r);
+      approximate(i, step);
+      double change = largest(dx);
+      if(!(change < 1e10)) die("GPU solver failed");
+      run("add_correction", N, dx, hi[i], lo[i]);
+      // the remaining error should be about change * step, but let us be careful
+      if(change * step * 100 < precision) break;
+      }
+    printf("  %s: %d iterations\n", i ? "Y" : "X", iterations);
+    }
+  };
+
+struct backend : solver_backend {
+  multigrid_solver s;
+  void analyze(const stencil_system& sys) override { s.prepare(sys); }
+  void factorize(const stencil_system&, int) override {}
+  void solve(const vector<double>&, vector<double>&) override { die("not used"); }
+  
+  void solve_precisely(const stencil_system&, int i, vector<ld>& x) override {
+    s.solve(i, 1e-20);
+    vector<double> hi(s.N), lo(s.N);
+    s.hi[i].download(hi); s.lo[i].download(lo);
+    x.resize(s.N);
+    for(int k=0; k<s.N; k++) x[k] = ld(hi[k]) + lo[k];
+    }
+  };
+
+// --- images ---
+
+// see 'locate' in gpu_kernels.cpp
+const int max_steps = 24;
+
+// for the greater ones, the images would not be accurate
+const ld max_depth = 50;
+
+void flatten(vector<double>& to, const transmatrix& T) { for(ld x: T) to.push_back(x); }
+
+struct renderer {
+
+  // a part of the system which is drawn separately
+  struct region {
+    int first, qty;
+    ld cscale, xcenter, depth;
+    };
+  
+  multigrid_solver solver;
+  vector<region> regions;
+  
+  buffer steps, periods, position, out, images[2], chunks, index, result, candidates, points, xmats;
+  int width[2], height[2], nperiods;
+  vector<transmatrix> period_matrices;
+  
+  void set_periods(const vector<transmatrix>& matrices) {
+    init();
+    period_matrices = matrices;
+    nperiods = size(matrices);
+    vector<double> data;
+    for(auto& T: matrices) flatten(data, T);
+    periods.upload(data);
+
+    // the j-th step goes from distance j*log(16) to (j+1)*log(16)
+    data.clear();
+    for(int sign: {1, -1}) for(int j=0; j<max_steps; j++) for(int dir=-8; dir<=8; dir++) {
+      ld power = std::pow(ld(16), j), ch = (power + 1/power) / 2, sh = sign * (power - 1/power) / 2;
+      ld e = dir / (16 * power), s = sinh(e), h = sinh(e/2), hc = h * ch, hs = h * sh;
+      transmatrix T = {
+        1 + 2*h*h, s * sh, s * ch,
+        -s * sh, 1 - 2*hs*hs, -2*hc*hs,
+        s * ch, 2*hc*hs, 1 + 2*hc*hc
+        };
+      flatten(data, mul(T, ypush(sign * log(ld(16)))));
+      }
+    steps.upload(data);
+    }
+  
+  void set_image(int id, const bitmap& b) {
+    init();
+    width[id] = b.s->w; height[id] = b.s->h;
+    vector<color> data;
+    data.reserve(b.s->w * (size_t) b.s->h);
+    for(int y=0; y<b.s->h; y++) { auto row = b[y]; data.insert(data.end(), row.v, row.v + b.s->w); }
+    images[id].upload(data);
+    }
+
+  // compute the map; the regions should have first and qty given
+  void solve(const stencil_system& sys) {
+    solver.prepare(sys);
+    vector<int> pos;
+    pos.reserve(sys.points.size());
+    for(auto p: sys.points) pos.push_back(p.y * SX + p.x);
+    position.upload(pos);
+    
+    solver.solve(1, 1e-18);
+    solver.solve(0, 1e-18);
+    if(measure() > 30) {
+      // this is not enough for the points which are so close to the boundary
+      solver.solve(1, 1e-27, true);
+      solver.solve(0, 1e-27, true);
+      measure();
+      }
+    }
+
+  static ld band_y(double hi, double lo) {
+    static const ld pi = acos(ld(-1));
+    if(hi > .5) return log(tan(pi/2 * ((1 - ld(hi)) - lo)));
+    return -log(tan(pi/2 * (ld(hi) + lo)));
+    }
+  
+  // compute cscale and depth for all regions; returns the greatest depth
+  ld measure() {
+    const int chunk_size = 4096;
+    vector<int> bounds, owner;
+    for(int i=0; i<isize(regions); i++) 
+      for(int at=0; at<regions[i].qty; at+=chunk_size) bounds.push_back(regions[i].first + at), owner.push_back(i);
+    bounds.push_back(solver.N);
+    int n = size(owner);
+    chunks.upload(bounds);
+    result.need(3 * n * sizeof(double));
+    auto& S = solver;
+    run("measure_map", n, chunks, S.levels[0].nei, S.hi[0], S.lo[0], S.hi[1], S.lo[1], result);
+    vector<double> data(3 * n), sx(regions.size(), 0), sy(regions.size(), 0), closest(regions.size(), .5);
+    result.download(data);
+    for(int i=0; i<n; i++) {
+      int r = owner[i];
+      sx[r] += data[3*i]; sy[r] += data[3*i+1]; closest[r] = min(closest[r], data[3*i+2]);
+      }
+    ld deepest = 0;
+    for(int r=0; r<isize(regions); r++) {
+      // X should change as fast as Y
+      regions[r].cscale = sqrt(sx[r] / sy[r]);
+      regions[r].depth = closest[r] > 0 ? band_y(closest[r], 0) : HUGE_VAL;
+      deepest = max(deepest, regions[r].depth);
+      }
+    return deepest;
+    }
+  
+  // the values of X or Y at the given unknowns, as hi, lo, hi, lo...
+  vector<double> get(int i, const vector<int>& ids) {
+    vector<double> data(2 * ids.size());
+    index.upload(ids);
+    result.need(data.size() * sizeof(double));
+    run("gather", size(ids), index, solver.hi[i], solver.lo[i], result);
+    result.download(data);
+    return data;
+    }
+  
+  // points: 5 numbers each, see 'align_images'
+  vector<double> evaluate(const vector<transmatrix>& cand, int npoints) {
+    vector<double> data, res(cand.size());
+    data.reserve(9 * cand.size());
+    for(auto& T: cand) flatten(data, T);
+    candidates.upload(data);
+    result.need(res.size() * sizeof(double));
+    run("align_images", size(cand), candidates, npoints, points, nperiods, periods, steps, result);
+    result.download(res);
+    return res;
+    }
+  
+  // Draw the region with the given image, moved by T. Returns the locations of the given points, 3 numbers each.
+  vector<double> draw(const region& r, const transmatrix& T, int image, const vector<int>& ids) {
+    static const ld pi = acos(ld(-1));
+    ld xscale = pi / r.cscale;
+    int lo = floor(-r.xcenter * xscale) - 1, hi = ceil((1 - r.xcenter) * xscale) + 1;
+    vector<transmatrix> mats(hi - lo + 1);
+    mats[-lo] = reperiod(T, period_matrices);
+    for(int dir: {-1, 1}) for(int i=dir; i>=lo && i<=hi; i+=dir) {
+      auto& M = mats[i-lo];
+      M = mul(mats[i-dir-lo], xpush(dir));
+      fixmatrix(M);
+      M = reperiod(M, period_matrices);
+      }
+    vector<double> data;
+    for(auto& M: mats) flatten(data, M);
+    xmats.upload(data);
+    auto& S = solver;
+    run("draw_map", r.qty, r.first, S.levels[0].nei, position, S.hi[0], S.lo[0], S.hi[1], S.lo[1], 
+      double(r.xcenter), double(xscale), lo, isize(mats), xmats, nperiods, periods, steps, 
+      images[image], width[image], height[image], out);
+    
+    vector<double> res(3 * ids.size());
+    index.upload(ids);
+    result.need(res.size() * sizeof(double));
+    run("place_points", size(ids), index, S.hi[0], S.lo[0], S.hi[1], S.lo[1], 
+      double(r.xcenter), double(xscale), lo, isize(mats), xmats, nperiods, periods, steps, result);
+    result.download(res);
+    return res;
+    }
+  };
+
+}
+
+}

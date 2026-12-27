@@ -192,7 +192,7 @@ struct mg_hierarchy {
     auto& L = levels[l];
     auto& w = temp[l];
     w.x.assign(L.n, 0);
-    if(l == size(levels) - 1) {
+    if(l == isize(levels) - 1) {
       for(int k=0; k<L.n; k++) w.x[k] = w.b[k] * L.inv[i][k];
       return;
       }
