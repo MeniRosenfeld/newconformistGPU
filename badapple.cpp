@@ -11,7 +11,6 @@
 // done
 
 #include <sys/wait.h>
-#include <set>
 
 namespace nconf {
 
@@ -28,10 +27,20 @@ int read_all(int fd, void *buf, int cnt) {
   return cnt;
   }
 
-const int orig_sx = 480;
-const int orig_sy = 360;
+// the input video
+string badapple_input = "../bad-apple.mkv";
+int orig_sx = 480;
+int orig_sy = 360;
+string badapple_fps = "30";
 
+// the output is larger than the input by this factor
 double badapple_scale = 1;
+
+// All the sizes in pixels were chosen for the height of 360, so they need to be adjusted for larger outputs.
+double size_factor() { return max(1., SY / 360.); }
+
+// width of the lines where the regions are cut; 0 = the same proportion as at the height of 360
+int badapple_cut = 0;
 
 // windy = black
 bitmap bblack, bwhite, bout, bblack1;
@@ -132,6 +141,72 @@ void extend_outside(vector<ipoint>& pixels) { return;
   printf("number of points now: %d (apixels = %d)\n", int(pixels.size()), int(apixels.size()));
   }
 
+long long sqdist(ipoint a, ipoint b) {
+  long long dx = a.x - b.x, dy = a.y - b.y;
+  return dx*dx + dy*dy;
+  }
+
+// indices of the two boundary points which are the farthest from each other
+// (the first such pair, if there are many). They must be vertices of the convex hull.
+
+pair<int, int> farthest_pair(const vector<tuple<ipoint, int>>& ab) {
+  std::map<ipoint, int> first_index;
+  for(int i=0; i<isize(ab); i++) first_index.emplace(std::get<0>(ab[i]), i);
+  
+  vector<pair<ipoint, int>> hull;
+  auto add_chain = [&] (auto from, auto to) {
+    int base = size(hull);
+    for(auto it = from; it != to; ++it) {
+      while(isize(hull) >= base + 2) {
+        auto a = hull[size(hull)-2].first, b = hull.back().first, c = it->first;
+        long long turn = (long long)(b.x-a.x) * (c.y-a.y) - (long long)(b.y-a.y) * (c.x-a.x);
+        if(turn > 0) break;
+        hull.pop_back();
+        }
+      hull.push_back(*it);
+      }
+    };
+  add_chain(first_index.begin(), first_index.end());
+  add_chain(first_index.rbegin(), first_index.rend());
+  
+  long long best = 0;
+  pair<int, int> res(0, 0);
+  for(auto& h1: hull) for(auto& h2: hull) if(h1.second > h2.second) {
+    auto dist = sqdist(h1.first, h2.first);
+    pair<int, int> cand(h1.second, h2.second);
+    if(dist > best || (dist == best && cand < res)) best = dist, res = cand;
+    }
+  return res;
+  }
+
+// the closest pair of points from the two lists (the first one, if there are many)
+
+pair<ipoint, ipoint> closest_pair(const vector<ipoint>& as, const vector<ipoint>& bs) {
+  vector<pair<ipoint, int>> sorted;
+  for(int i=0; i<isize(bs); i++) sorted.emplace_back(bs[i], i);
+  // operator< compares y first
+  sort(sorted.begin(), sorted.end());
+  
+  long long best = 1ll << 60;
+  pair<ipoint, ipoint> res;
+  for(auto a: as) {
+    long long abest = best;
+    int index = -1;
+    auto consider = [&] (const pair<ipoint, int>& b) {
+      long long dy = b.first.y - a.y;
+      if(dy * dy > abest) return false;
+      auto dist = sqdist(a, b.first);
+      if(dist < abest || (dist == abest && index >= 0 && b.second < index)) abest = dist, index = b.second;
+      return true;
+      };
+    auto mid = std::lower_bound(sorted.begin(), sorted.end(), make_pair(a, -1));
+    for(auto it = mid; it != sorted.end() && consider(*it); ++it) ;
+    for(auto it = mid; it != sorted.begin() && consider(*(it-1)); --it) ;
+    if(index >= 0) best = abest, res = {a, bs[index]};
+    }
+  return res;
+  }
+
 bool prepare_for_mapping(const vector<ipoint> pixels) {
    sides.clear();
    create_side(stype::standard);
@@ -142,18 +217,12 @@ bool prepare_for_mapping(const vector<ipoint> pixels) {
 
   auto ab = all_boundary(pts);
   
-  int end1 = 0, end2 = 0;
-  ld bestdist = 0;
-  for(int i=0; i<int(ab.size()); i++)
-  for(int j=0; j<i; j++) {
-    ld dist = hypot(std::get<0>(ab[i]) - std::get<0>(ab[j]));
-    if(dist > bestdist) bestdist = dist, end1 = i, end2 = j;
-    }
-  
   if(ab.empty()) {
     printf("ab is empty\n");
     return false;
     }
+
+  auto [end1, end2] = farthest_pair(ab);
   
   auto [axy1, ad] = ab[end1];
   auto [bxy1, bd] = ab[end2];
@@ -170,8 +239,11 @@ vector<ipoint> choose_best(const vector<ipoint> origpixels) {
     return p[1] * p[1] + pow((p[0] - si.xcenter) / si.cscale[0], 2) / 2;
     };
   
+  // the number of points should not depend on the resolution
+  int step = int(8 * size_factor() + .5);
+
   vector<ipoint> mpixels;
-  for(auto p: origpixels) if(p.x % 8 == 0 && p.y % 8 == 0) mpixels.push_back(p);
+  for(auto p: origpixels) if(p.x % step == 0 && p.y % step == 0) mpixels.push_back(p);
   
   sort(mpixels.begin(), mpixels.end(), [&] (ipoint px, ipoint py) {
     ld bad_x = bad_of(pts[px].x);
@@ -418,9 +490,13 @@ void remove_line(ipoint a, ipoint b, int s) {
   which_side[sideno] = !s;
   int csideno = which_side.size();
   which_side.push_back(s);
-  for(int it=0; it<=1000; it++) for(int ay=-1; ay<=1; ay++) for(int ax=-1; ax<=1; ax++) {
-    int y = a.y + (b.y - a.y) * it / 1000 + ay;
-    int x = a.x + (b.x - a.x) * it / 1000 + ax;
+  int width = badapple_cut ? badapple_cut : int(3 * size_factor() + .5);
+  int lo = -(width-1)/2, hi = width/2;
+  int steps = max(1000, max(abs(b.x - a.x), abs(b.y - a.y)));
+  for(int it=0; it<=steps; it++) for(int ay=lo; ay<=hi; ay++) for(int ax=lo; ax<=hi; ax++) {
+    int y = a.y + (long long)(b.y - a.y) * it / steps + ay;
+    int x = a.x + (long long)(b.x - a.x) * it / steps + ax;
+    if(x < 0 || y < 0 || x >= SX || y >= SY) continue;
     if(map_id[y][x] == sideno)
       map_id[y][x] = csideno;
     }
@@ -455,30 +531,34 @@ void split_and_process(const vector<ipoint> origpixels, int s) {
   
   printf("found boundary after %d iterations\n", int(outer.size()));
   
-  std::map<pair<ipoint, int>, int> outer_map;
-  for(int i=0; i<int(outer.size()); i++) outer_map.emplace(outer[i], i);
-  std::set<ipoint> outer_set;
-  for(auto m: outer_map) outer_set.insert(std::get<0>(m.first));
+  // the index in outer for every point and direction, or -1
+  static vector2<array<int, 4>> outer_index;
+  outer_index.resize2(SX, SY);
+  for(auto& row: outer_index) std::fill(row.begin(), row.end(), array<int, 4>{-1, -1, -1, -1});
+  int outer_count = 0;
+  for(int i=0; i<int(outer.size()); i++) {
+    auto& oi = outer_index[outer[i].first];
+    if(oi == array<int, 4>{-1, -1, -1, -1}) outer_count++;
+    if(oi[outer[i].second] == -1) oi[outer[i].second] = i;
+    }
+  auto in_outer = [&] (ipoint xy) { return outer_index[xy] != array<int, 4>{-1, -1, -1, -1}; };
   
   vector<ipoint> inner;
 
   for(int y=1; y<SY-1; y++) for(int x=0; x<SX-1; x++) {
     ipoint xy(x, y);
     for(int d=0; d<4; d++)
-      if(get_map(xy) == sideno && get_map(xy + dv[d]) != sideno && !outer_set.count(xy)) {
+      if(get_map(xy) == sideno && get_map(xy + dv[d]) != sideno && !in_outer(xy)) {
         inner.push_back(xy);
         }
     }
 
-  printf("outer = %d, inner = %d\n", int(outer_set.size()), int(inner.size()));
+  printf("outer = %d, inner = %d\n", outer_count, int(inner.size()));
   
   if(inner.size()) {
-    ipoint cl1, cl2;
-    ld bestdist = 1e8;
-    for(auto [o, d]: outer) for(auto i: inner) {
-      ld dist = hypot(o - i);
-      if(dist < bestdist) bestdist = dist, cl1 = i, cl2 = o; 
-      }
+    vector<ipoint> outer_points;
+    for(auto& o: outer) outer_points.push_back(o.first);
+    auto [cl2, cl1] = closest_pair(outer_points, inner);
     remove_line(cl1, cl2, s);
     return;
     }
@@ -495,8 +575,8 @@ void split_and_process(const vector<ipoint> origpixels, int s) {
       if(d >= 2) continue;
       d ^= 2;
       int dist = 0;
-      while(!outer_map.count({xy, d})) xy += dv[d], dist++;
-      int j = outer_map[{xy, d}];
+      while(outer_index[xy][d] == -1) xy += dv[d], dist++;
+      int j = outer_index[xy][d];
       
       int idist = abs(i - j);
       
@@ -543,7 +623,7 @@ void process_frame() {
 
       for(auto pi: pixels) map_id[pi.y][pi.x] = sideno;
       
-      if(pixels.size() < 100) {
+      if(pixels.size() < 100 * size_factor() * size_factor()) {
         for(auto pi: pixels) {
           opixels[pi] = ipixels_scaled(pi.x, pi.y);
           }
@@ -558,8 +638,13 @@ void process_frame() {
 
 int video_out;
 
+string shell_quote(const string& s) {
+  string res = "'";
+  for(char c: s) if(c == '\'') res += "'\\''"; else res += c;
+  return res + "'";
+  }
+
 void badapple(int fbase, int froof, const char *outfile) {
-  const int frames = 6572;
   SX = orig_sx * badapple_scale; SY = orig_sy * badapple_scale;
   ipixels.resize2(orig_sx, orig_sy);
   opixels.resize2(SX, SY);
@@ -593,14 +678,16 @@ void badapple(int fbase, int froof, const char *outfile) {
   if(pid == 0) {
     fprintf(stderr, "in child\n");
    fprintf(stderr, "making fformat\n");
-    char fformat[200];
-    sprintf(fformat, "ffmpeg -y -i ../bad-apple.mkv -f rawvideo -pix_fmt bgra /dev/fd/%d 2>/dev/null", tab[1]);
-    int sys = system(fformat);
     ::close(tab[0]);
+    string command = "ffmpeg -y -i " + shell_quote(badapple_input) + " -f rawvideo -pix_fmt bgra /dev/fd/" + std::to_string(tab[1]) + " 2>/dev/null </dev/null";
+    int sys = system(command.c_str());
     fprintf(stderr, "input system call returned %d: %s\n", sys, strerror(errno));
     ::close(tab[1]);
     exit(0);
     }
+
+  // otherwise the output process would keep it open too, and we would never see the end of the input
+  ::close(tab[1]);
 
   array<int, 2> tab_out;
   if(pipe(&tab_out[0])) {
@@ -614,9 +701,9 @@ void badapple(int fbase, int froof, const char *outfile) {
     if(dup(tab_out[0]) != 0) exit(1);
     if(close(tab_out[1]) != 0) exit(1);
     if(close(tab_out[0]) != 0) exit(1);
-    char fformat[200];
-    sprintf(fformat, "ffmpeg -y -f rawvideo -pix_fmt bgra -s %dx%d -r 30 -i - -pix_fmt yuv420p -codec:v libx264 %s 2>/dev/null", SX, SY, outfile);
-    int sys = system(fformat);
+    string command = "ffmpeg -y -f rawvideo -pix_fmt bgra -s " + std::to_string(SX) + "x" + std::to_string(SY)
+      + " -r " + shell_quote(badapple_fps) + " -i - -pix_fmt yuv420p -codec:v libx264 " + shell_quote(outfile) + " 2>/dev/null";
+    int sys = system(command.c_str());
     fprintf(stderr, "output system call returned %d: %s\n", sys, strerror(errno));
     exit(0);
     }
@@ -625,14 +712,15 @@ void badapple(int fbase, int froof, const char *outfile) {
   
   text_progress = false;
 
-  ::close(tab[1]);
   video_out = tab_out[1];
   
-  for(int i=0; i<frames; i++) {
+  for(int i=0; i<froof; i++) {
   
     // auto oipixels = ipixels;
     
-    for(int y=0; y<orig_sy; y++) read_all(tab[0], &ipixels[y][0], 4 * orig_sx);
+    bool eof = false;
+    for(int y=0; y<orig_sy; y++) if(read_all(tab[0], &ipixels[y][0], 4 * orig_sx)) eof = true;
+    if(eof) { printf("the input ends at frame %d\n", i); break; }
     
     // if(i < 150 || i >= 180) continue;
     if(i < fbase || i >= froof) continue;

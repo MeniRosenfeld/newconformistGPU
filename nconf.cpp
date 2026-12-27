@@ -1444,8 +1444,9 @@ bool measure(sideinfo& si) {
     for(int i: {0,1}) cscs[i].push_back(c[i]);
     }
   
-  for(int i: {0,1}) sort(cscs[i].begin(), cscs[i].end());  
   int q = size(cscs[0]);
+  // we only need the medians
+  for(int i: {0,1}) std::nth_element(cscs[i].begin(), cscs[i].begin() + q/2, cscs[i].end());
   
   printf("point counts: %d/%d/%d\n", q, valid, total);
   if(!q) return false;
@@ -1453,18 +1454,13 @@ bool measure(sideinfo& si) {
   
   si.cscale = { cscs[0][q/2], cscs[1][q/2] };
   
-  /* for(int i=0; i<=16; i++) {
-    int id = (q * i - 1) / 16;
-    printf("[%2d] %Lf %Lf\n", i, cscs[0][id], cscs[1][id]);
-    } */
-
   printf("conformity: %Lf %Lf (%d points)\n", si.cscale[0], si.cscale[1], q);
   if(abs(si.cscale[0]) < 1e-6) return false;
   
   vector<ld> xes;
   for(int y=0; y<SY; y++)
   for(int x=0; x<SX; x++) if(gpts[y][x].side == sii) if(inner(gpts[y][x].type)) xes.push_back(gpts[y][x].x[0]);
-  sort(xes.begin(), xes.end());
+  std::nth_element(xes.begin(), xes.begin() + size(xes) / 2, xes.end());
   si.xcenter = xes[size(xes) / 2] + si.animshift;
   printf("xcenter: %Lf\n", si.xcenter);
 
@@ -1798,6 +1794,15 @@ int main(int argc, char **argv) {
       }
     else if(s == "-draw-each") {
       draw_each = atoi(next_arg());
+      }
+    else if(s == "-badapple-in") {
+      badapple_input = next_arg();
+      orig_sx = atoi(next_arg());
+      orig_sy = atoi(next_arg());
+      badapple_fps = next_arg();
+      }
+    else if(s == "-badapple-cut") {
+      badapple_cut = atoi(next_arg());
       }
     else if(s == "-badapple-scale") {
       badapple_scale = atof(next_arg());
