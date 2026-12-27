@@ -697,6 +697,8 @@ void badapple(int fbase, int froof, const char *outfile) {
   
   int pid_out = fork();
   if(pid_out == 0) {
+    // the input process should be stopped when the main process closes this
+    ::close(tab[0]);
     close(0);
     if(dup(tab_out[0]) != 0) exit(1);
     if(close(tab_out[1]) != 0) exit(1);
