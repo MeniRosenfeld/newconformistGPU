@@ -12,6 +12,8 @@
 //
 // A backend sees only stencil_system: it knows nothing about shapes, sides or images.
 
+#include <chrono>
+
 #if CAP_CHOLMOD
 #include <suitesparse/cholmod.h>
 #endif
@@ -271,15 +273,26 @@ void refined_solve(solver_backend& backend, const stencil_system& sys, int i, ve
   }
 
 void computemap_sparse(pointmap& ptmap, solver_backend& backend) {
+  auto start = std::chrono::steady_clock::now();
+  auto report = [&] (const char *what) {
+    auto now = std::chrono::steady_clock::now();
+    printf("  %s: %.3f s\n", what, std::chrono::duration<double>(now - start).count());
+    start = now;
+    };
+
   stencil_system sys;
   build_system(ptmap, sys);
+  report("building the system");
   printf("Solving for %d points\n", isize(sys.points));
   if(sys.points.empty()) return;
   backend.analyze(sys);
+  report("analysis");
   vector<ld> x;
   for(int i: {0, 1}) {
     backend.factorize(sys, i);
+    report("factorization");
     refined_solve(backend, sys, i, x);
+    report("solution");
     for(int k=0; k<isize(x); k++) ptmap[sys.points[k]].x[i] = x[k];
     }
   }
