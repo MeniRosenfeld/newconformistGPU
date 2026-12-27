@@ -51,6 +51,10 @@ int badapple_cut = 0;
 // a region is cut if going around it is this many times longer than the cut; larger = fewer cuts
 ld badapple_cut_ratio = 20;
 
+// GPU only: Regions which are not cut are still divided into parts in the same way, using this ratio. The parts are
+// moved independently, and the image is bent a bit between them. 0 = do not divide
+ld badapple_soft_ratio = 0;
+
 // with a larger ratio, regions are still cut if some points have the band coordinate larger than this,
 // because ld is not precise enough there
 const ld max_depth = 33;
@@ -559,6 +563,78 @@ void remove_line(ipoint a, ipoint b, int s) {
     }
   }
 
+#if CAP_GPU
+// the ends of a cut; the parts are separated by the bottom or right edges of its pixels
+struct soft_cut { ipoint a, b; int s; };
+
+// the soft cuts used in the previous frame, and in this one
+vector<soft_cut> last_cuts, next_cuts;
+
+ipoint middle(const soft_cut& c) { return ipoint((c.a.x + c.b.x) / 2, (c.a.y + c.b.y) / 2); }
+int length(const soft_cut& c) { return abs(c.a.x - c.b.x) + abs(c.a.y - c.b.y) + 1; }
+
+vector<soft_cut> find_soft_cuts(const vector<pair<ipoint, int>>& outer, const vector<array<int, 3>>& facing, int s) {
+  vector<soft_cut> res;
+  if(!badapple_soft_ratio) return res;
+  // cuts similar to the ones in the previous frame are better, so that they do not appear and disappear all the time
+  const ld bonus = 1.5;
+  
+  struct candidate { int i, j; ld len, factor; };
+  vector<candidate> cand;
+  for(auto& f: facing) {
+    soft_cut c{outer[f[0]].first, outer[f[1]].first, s};
+    auto m = middle(c);
+    ld len = length(c), factor = 1;
+    for(auto& l: last_cuts) if(l.s == s) {
+      auto m1 = middle(l);
+      if(abs(m.x - m1.x) + abs(m.y - m1.y) < len/2) factor = bonus;
+      }
+    cand.push_back({f[0], f[1], len, factor});
+    }
+  
+  // The boundary of a part consists of the indices in outer, in order, and of cuts. Here, prev[i] is the length of the
+  // cut before i, if any.
+  struct part { vector<int> ids; vector<candidate> cand; };
+  vector<int> position(outer.size(), -1);
+  vector<ld> prev(outer.size(), 0);
+  vector<part> parts(1);
+  for(int i=0; i<int(outer.size()); i++) parts[0].ids.push_back(i);
+  parts[0].cand = std::move(cand);
+
+  while(parts.size()) {
+    auto P = std::move(parts.back()); parts.pop_back();
+    ld total = 0;
+    vector<ld> at;
+    for(int i: P.ids) { total += prev[i]; position[i] = at.size(); at.push_back(total); total++; }
+    ld best = 1 / badapple_soft_ratio;
+    const candidate *chosen = nullptr;
+    for(auto& c: P.cand) {
+      ld d = abs(at[position[c.i]] - at[position[c.j]]);
+      d = min(d, total - d);
+      if(d > 0 && c.len < best * d * c.factor) best = c.len / d / c.factor, chosen = &c;
+      }
+    if(chosen) {
+      int i = min(position[chosen->i], position[chosen->j]), j = max(position[chosen->i], position[chosen->j]);
+      part Q, R;
+      for(int k=0; k<int(P.ids.size()); k++) (k >= i && k < j ? Q : R).ids.push_back(P.ids[k]);
+      for(auto& c: P.cand) {
+        auto in_q = [&] (int t) { return position[t] >= i && position[t] < j; };
+        if(&c != chosen && in_q(c.i) == in_q(c.j)) (in_q(c.i) ? Q : R).cand.push_back(c);
+        }
+      res.push_back({outer[chosen->i].first, outer[chosen->j].first, s});
+      ld gap_i = prev[P.ids[i]], gap_j = prev[P.ids[j]];
+      prev[P.ids[i]] = chosen->len + gap_j;
+      prev[P.ids[j]] = chosen->len + gap_i;
+      if(Q.ids.size()) parts.push_back(std::move(Q));
+      if(R.ids.size()) parts.push_back(std::move(R));
+      }
+    }
+  return res;
+  }
+
+void gpu_add_region(const vector<ipoint>& pixels, int s, bool can_cut, ipoint cl1, ipoint cl2, const vector<soft_cut>& cuts);
+#endif
+
 void split_and_process(const vector<ipoint>& origpixels, int s) {
 
   // the rectangle containing all the pixels
@@ -638,6 +714,9 @@ void split_and_process(const vector<ipoint>& origpixels, int s) {
   ld bestval = HUGE_VAL;
   ipoint cl1, cl2;
 
+  // pairs of indices such that we get from one to the other one by going straight, and the distances
+  vector<array<int, 3>> facing;
+
   {
     int os = outer.size();
     int ii=0, ij=0;
@@ -650,6 +729,8 @@ void split_and_process(const vector<ipoint>& origpixels, int s) {
       int dist = 0;
       while(outer_index[xy][d] == -1) xy += dv[d], dist++;
       int j = outer_index[xy][d];
+      
+      if(badapple_soft_ratio) facing.push_back({i, j, dist});
       
       int idist = abs(i - j);
       
@@ -667,7 +748,7 @@ void split_and_process(const vector<ipoint>& origpixels, int s) {
   if(bestval * badapple_cut_ratio >= 1) {
     bool can_cut = bestval * 20 < 1;
     #if CAP_GPU
-    if(use_gpu()) { gpu_add_region(origpixels, s, can_cut, cl1, cl2); return; }
+    if(use_gpu()) { gpu_add_region(origpixels, s, can_cut, cl1, cl2, find_soft_cuts(outer, facing, s)); return; }
     #endif
     if(process_after_split(origpixels, s, can_cut)) return;
     printf("too deep, needs to be cut\n");
@@ -743,11 +824,68 @@ struct gpu_region {
   ipoint cl1, cl2;       // where to cut if necessary
   int first_sample, samples, first_lattice, lattice;
   bool failed;
+  vector<soft_cut> cuts;
+  int parts;
   };
+
+// the isometries which do not change the images, up to the periods
+vector<transmatrix> symmetries;
+
+// The images are periodic, but they usually have more symmetries. Here we check the orientation-preserving symmetries of 
+// the {7,3} tiling, which the periods of the zebra pattern belong to.
+void find_symmetries() {
+  static const ld pi = acos(ld(-1));
+  symmetries = { xpush(0) };
+  ld halfway = std::acosh(std::cos(pi/3) / std::sin(pi/7));
+  vector<transmatrix> generators = { spin(2*pi/7), mul(xpush(2*halfway), spin(pi)) };
+  auto same = [] (const transmatrix& A, const transmatrix& B) {
+    // is A * inverse(B) one of the periods?
+    auto C = reperiod(mul(A, inverse(B)), zebra_matrices);
+    for(int i=0; i<9; i++) if(abs(C[i] - (i % 4 ? 0 : 1)) > 1e-3) return false;
+    return true;
+    };
+  for(int i=0; i<int(symmetries.size()); i++) for(auto& G: generators) {
+    auto T = reperiod(mul(symmetries[i], G), zebra_matrices);
+    fixmatrix(T);
+    bool known = false;
+    for(auto& S: symmetries) if(same(T, S)) { known = true; break; }
+    if(!known) symmetries.push_back(T);
+    if(symmetries.size() > 2000) { symmetries = { xpush(0) }; return; }
+    }
+  
+  // the average color around the given point
+  auto look = [] (bitmap& b, const hyperpoint& h0, int p) {
+    auto h = hyper_to_disk(reperiod(h0, zebra_matrices));
+    ld size = b.s->h / 2., total = 0;
+    for(int y=-2; y<=2; y++) for(int x=-2; x<=2; x++) {
+      int px = int((1 + h[0]) * size + x * size / 1000), py = int((1 + h[1]) * size + y * size / 1000);
+      total += part(b[max(0, min(b.s->h-1, py))][max(0, min(b.s->w-1, px))], p);
+      }
+    return total / 25;
+    };
+  vector<hyperpoint> samples;
+  for(int i=0; i<500; i++) {
+    ld a = i * 2.399963, r = std::acosh(1 + 5.7 * (i + .5) / 500);
+    samples.push_back({std::sinh(r) * std::cos(a), std::sinh(r) * std::sin(a), std::cosh(r)});
+    }
+  int all = symmetries.size(), at = 1;
+  auto compare = [&] (const transmatrix& T, int shift) {
+    ld res = 0;
+    for(auto b: {&bblack, &bwhite}) for(int i=0; i<500; i++) for(int p=0; p<3; p++)
+      res += abs(look(*b, samples[i], p) - look(*b, mul(T, samples[(i + shift) % 500]), p));
+    return res;
+    };
+  // this is how different they are when T is not a symmetry
+  ld different = compare(symmetries[0], 7);
+  for(int i=1; i<all; i++) if(compare(symmetries[i], 0) < different * .25) symmetries[at++] = symmetries[i];
+  symmetries.resize(at);
+  printf("symmetries of the images: %d of %d\n", at, all);
+  }
 
 gpu::renderer *gpu_renderer;
 stencil_system gpu_system;
 vector<gpu_region> gpu_regions;
+vector<int> gpu_part_of;  // which part of its region every point belongs to
 vector2<type_only> gpu_types;
 vector2<int> gpu_ids;
 
@@ -766,9 +904,57 @@ void gpu_init() {
   last_lattice.resize2(SX / lattice_step + 1, SY / lattice_step + 1);
   for(auto& row: last_lattice) for(auto& p: row) p = {0, 0, 1};
   next_lattice = last_lattice;
+  if(badapple_soft_ratio) find_symmetries();
   }
 
-void gpu_add_region(const vector<ipoint>& pixels, int s, bool can_cut, ipoint cl1, ipoint cl2) {
+// find the parts of the last region
+void find_parts(gpu_region& r, int first) {
+  auto& S = gpu_system;
+  int N = size(S.points);
+  gpu_part_of.resize(first);
+  gpu_part_of.resize(N, 0);
+  r.parts = 1;
+  // parts containing almost no lattice points cannot be aligned, so remove a cut and try again
+  while(r.cuts.size()) {
+    // directions in which we cannot go: 1 = right, 2 = down
+    vector<char> blocked(N - first, 0);
+    for(auto& c: r.cuts) {
+      ipoint lo(min(c.a.x, c.b.x), min(c.a.y, c.b.y)), hi(max(c.a.x, c.b.x), max(c.a.y, c.b.y));
+      // the direction of the cut is not known if it consists of one pixel, but then it is not needed
+      for(int y=lo.y; y<=hi.y; y++) for(int x=lo.x; x<=hi.x; x++) blocked[gpu_ids[y][x] - first] |= lo.x == hi.x ? 1 : 2;
+      }
+    vector<int> up(N - first);
+    for(int i=0; i<N-first; i++) up[i] = i;
+    auto root = [&] (int i) { while(up[i] != i) i = up[i] = up[up[i]]; return i; };
+    for(int i=0; i<N-first; i++) for(int d: {0, 3}) {
+      int k = S.nei[first+i][d];
+      if(k < 0 || (blocked[i] & (d ? 2 : 1))) continue;
+      int a = root(i), b = root(k - first);
+      if(a != b) up[max(a, b)] = min(a, b);
+      }
+    r.parts = 0;
+    vector<int> lattice_points;
+    for(int i=0; i<N-first; i++) {
+      int& p = gpu_part_of[first+i];
+      if(up[i] == i) p = r.parts++, lattice_points.push_back(0);
+      else p = gpu_part_of[first + root(i)];
+      auto xy = S.points[first+i];
+      if(xy.x % lattice_step == 0 && xy.y % lattice_step == 0) lattice_points[p]++;
+      }
+    int worst = -1, worst_points = 6;
+    for(int i=0; i<int(r.cuts.size()); i++) {
+      int k = gpu_ids[middle(r.cuts[i])], k2 = S.nei[k][r.cuts[i].a.x == r.cuts[i].b.x ? 0 : 3];
+      int q = k2 < 0 || gpu_part_of[k] == gpu_part_of[k2] ? -1 : min(lattice_points[gpu_part_of[k]], lattice_points[gpu_part_of[k2]]);
+      if(q < worst_points) worst = i, worst_points = q;
+      }
+    if(worst < 0) return;
+    r.cuts.erase(r.cuts.begin() + worst);
+    r.parts = 1;
+    std::fill(gpu_part_of.begin() + first, gpu_part_of.end(), 0);
+    }
+  }
+
+void gpu_add_region(const vector<ipoint>& pixels, int s, bool can_cut, ipoint cl1, ipoint cl2, const vector<soft_cut>& cuts) {
   if(gpu_regions.empty()) gpu_system = stencil_system();
   ipoint lo = pixels[0], hi = pixels[0];
   for(auto p: pixels) {
@@ -791,46 +977,146 @@ void gpu_add_region(const vector<ipoint>& pixels, int s, bool can_cut, ipoint cl
   
   gpu_region r;
   r.s = s; r.sideno = sideno; r.can_cut = can_cut; r.cl1 = cl1; r.cl2 = cl2;
+  r.cuts = cuts;
+  find_parts(r, reg.first);
   gpu_regions.push_back(r);
 
   for(int y=lo1.y; y<=hi1.y; y++) for(int x=lo1.x; x<=hi1.x; x++) gpu_types[y][x].type = ptype::outside;
   }
 
-// Find how to move the image of the region so that it is similar to the previous frame. In choose_best_shift
-// the attempts are done one by one, here they are done in groups.
-transmatrix gpu_choose_shift(int points) {
+// a point of the lattice, in band coordinates; 'size' is the number of pixels per hyperbolic unit
+struct lattice_point { ipoint p; ld x, y, size; };
+
+// xpush and ypush compute only in double precision
+transmatrix precise_xpush(ld a) { return { std::cosh(a), 0, std::sinh(a), 0, 1, 0, std::sinh(a), 0, std::cosh(a) }; }
+transmatrix precise_ypush(ld a) { return { 1, 0, 0, 0, std::cosh(a), std::sinh(a), 0, std::sinh(a), std::cosh(a) }; }
+
+// the isometry which moves the center to h, and direction 0 towards h2
+transmatrix frame_at(const hyperpoint& h, const hyperpoint& h2) {
+  auto push_to = [] (const hyperpoint& h) {
+    ld r = asinh(std::hypot(h[0], h[1])), a = std::atan2(h[1], h[0]);
+    return mul(spin(-a), mul(precise_xpush(r), spin(a)));
+    };
+  auto T = push_to(h);
+  auto back = push_to(hyperpoint{-h[0], -h[1], h[2]});
+  auto d = mul(back, h2);
+  return mul(T, spin(-std::atan2(d[1], d[0])));
+  }
+
+// The frame at a point of the lattice is the isometry which moves the center there, and direction 0 to the one parallel
+// to the axis of the band. These functions tell how the whole band is moved, given what happens to the frame, and the
+// other way around.
+transmatrix band_from_frame(transmatrix M, const lattice_point& a) {
+  auto go = [&] (const transmatrix& T) { M = mul(M, T); fixmatrix(M); M = reperiod(M, zebra_matrices); };
+  for(ld y = a.y; y; ) { ld step = max<ld>(-far_step, min(far_step, y)); go(precise_ypush(-step)); y -= step; }
+  for(ld x = a.x; x; ) { ld step = max<ld>(-far_step, min(far_step, x)); go(precise_xpush(-step)); x -= step; }
+  return M;
+  }
+
+transmatrix frame_from_band(transmatrix M, const lattice_point& a) {
+  auto go = [&] (const transmatrix& T) { M = mul(M, T); fixmatrix(M); M = reperiod(M, zebra_matrices); };
+  for(ld x = a.x; x; ) { ld step = max<ld>(-far_step, min(far_step, x)); go(precise_xpush(step)); x -= step; }
+  for(ld y = a.y; y; ) { ld step = max<ld>(-far_step, min(far_step, y)); go(precise_ypush(step)); y -= step; }
+  return M;
+  }
+
+// the point b, as seen from the frame at a: ypush(-a.y) * xpush(b.x-a.x) * ypush(b.y) * center
+hyperpoint seen_from(const lattice_point& a, const lattice_point& b) {
+  ld dx = b.x - a.x, h = std::sinh(dx/2), vz = std::cosh(b.y);
+  return { std::sinh(dx) * vz, std::sinh(b.y - a.y) - 2*h*h * std::sinh(a.y) * vz, std::cosh(b.y - a.y) + 2*h*h * std::cosh(a.y) * vz };
+  }
+
+// The frame which makes the image at the point a the same as in the previous frame of the animation; b is a point close
+// to it, used to find the direction. If the region did not change, we get the same isometry of the band everywhere.
+transmatrix continuing_frame(const lattice_point& a, const lattice_point& b) {
+  auto last = [] (const lattice_point& l) { return last_lattice[l.p.y / lattice_step][l.p.x / lattice_step]; };
+  auto la = last(a), lb = last(b);
+  // this could be another copy of the point
+  auto dist = [&] (const hyperpoint& h) { return h[2] * la[2] - h[0] * la[0] - h[1] * la[1]; };
+  auto best = lb;
+  for(auto& P: zebra_matrices) { auto h = mul(P, lb); if(dist(h) < dist(best)) best = h; }
+  auto v = seen_from(a, b);
+  return mul(frame_at(la, best), spin(std::atan2(v[1], v[0])));
+  }
+
+// Find how to move the image of a part of a region so that it is similar to the previous frame. The points should be
+// ordered by size; next_to contains pairs of adjacent ones. Returns the average distance.
+ld gpu_choose_move(const vector<lattice_point>& points, const vector<pair<int, int>>& next_to, transmatrix& best) {
+  if((badapple_flags & 1) || points.empty()) return 0;
+  auto& R = *gpu_renderer;
+  vector<double> data;
+  for(auto& l: points) {
+    auto& mem = last_lattice[l.p.y / lattice_step][l.p.x / lattice_step];
+    for(ld v: {l.x, l.y, mem[0], mem[1], mem[2]}) data.push_back(v);
+    }
+  R.points.upload(data);
+
   auto eps = [&] () { return (rand() % 10000 - 4999.5) / 10000; };
-  transmatrix best = xpush(0);
-  if((badapple_flags & 1) || !points) return best;
-  double best_dist = HUGE_VAL;
+  ld best_dist = HUGE_VAL;
   vector<transmatrix> attempts;
   auto evaluate = [&] {
-    auto res = gpu_renderer->evaluate(attempts, points);
+    auto res = R.evaluate(attempts, points.size());
     for(int i=0; i<isize(res); i++) if(res[i] < best_dist) best_dist = res[i], best = attempts[i];
     attempts.clear();
-    // keep it close to the center, where the computations are accurate
-    fixmatrix(best);
-    best = reperiod(best, zebra_matrices);
     };
 
-  // every point is equivalent to one in this distance from the center (its cosh is given)
-  const ld range = 6.7;
-  for(int i=0; i<12000; i++) {
-    ld r = acosh(1 + (range - 1) * (eps() + .5));
-    attempts.push_back(mul(spin(2 * M_PI * eps()), mul(xpush(r), spin(2 * M_PI * eps()))));
-    }
-  evaluate();
-  const int groups = 20;
-  for(int g=0; g<groups; g++) {
-    ld size = exp(-g * 6. / groups);
-    for(int i=0; i<400; i++) {
-      auto T = spin(M_PI/2 * eps() * size);
-      if(i & 1) T = mul(T, mul(xpush(eps() * size), ypush(eps() * size)));
-      attempts.push_back(mul(best, T));
+  // usually, one of the points should not move
+  for(auto p: next_to) attempts.push_back(band_from_frame(continuing_frame(points[p.first], points[p.second]), points[p.first]));
+  if(attempts.size()) evaluate();
+  
+  if(best_dist > .1 * points.size()) {
+    // every point is equivalent to one in this distance from the center (its cosh is given)
+    const ld range = 6.7;
+    for(int i=0; i<12000; i++) {
+      ld r = acosh(1 + (range - 1) * (eps() + .5));
+      attempts.push_back(mul(spin(2 * M_PI * eps()), mul(xpush(r), spin(2 * M_PI * eps()))));
       }
     evaluate();
     }
-  printf("average distance: %f, %d points\n", best_dist / points, points);
+
+  // improve it, by moving the image around the point where it is the largest
+  const int groups = 8;
+  for(int g=0; g<groups; g++) {
+    ld size = .5 * exp(-g * 5. / groups);
+    auto F = frame_from_band(best, points[0]);
+    for(int i=0; i<60; i++) {
+      auto T = spin(M_PI/2 * eps() * size);
+      if(i & 1) T = mul(T, mul(xpush(eps() * size), ypush(eps() * size)));
+      attempts.push_back(band_from_frame(mul(F, T), points[0]));
+      }
+    evaluate();
+    }
+  return best_dist / points.size();
+  }
+
+// One part moves the frame at the center of a passage to F, and the other part to G. Move G by a symmetry of the images,
+// so that they are as similar as possible. 'along' is the direction of the passage.
+transmatrix match_frames(const transmatrix& F, const transmatrix& G, ld along) {
+  vector<hyperpoint> tests;
+  for(int d=0; d<4; d++) {
+    ld a = along + d * M_PI / 2, r = d % 2 ? .75 : 1;
+    tests.push_back({std::sinh(r) * std::cos(a), std::sinh(r) * std::sin(a), std::cosh(r)});
+    }
+  // cosh of the distance
+  auto dist = [] (const hyperpoint& a, const hyperpoint& b) { return a[2] * b[2] - a[0] * b[0] - a[1] * b[1]; };
+  hyperpoint center{F[2], F[5], F[8]};
+  ld best_value = HUGE_VAL;
+  transmatrix best = G;
+  for(auto& S: symmetries) {
+    auto T = mul(S, G);
+    // move it as close as possible
+    for(bool again = true; again; ) {
+      again = false;
+      ld d = dist(center, hyperpoint{T[2], T[5], T[8]}) - 1e-9;
+      for(auto& P: zebra_matrices) {
+        auto h = mul(P, hyperpoint{T[2], T[5], T[8]});
+        if(dist(center, h) < d) { T = mul(P, T); fixmatrix(T); again = true; break; }
+        }
+      }
+    ld value = 0;
+    for(auto& h: tests) value = max(value, dist(mul(F, h), mul(T, h)));
+    if(value < best_value) best_value = value, best = T;
+    }
   return best;
   }
 
@@ -844,6 +1130,7 @@ void gpu_remove_failed() {
     int shift = r.first - at;
     if(shift) for(int k=at; k<at+r.qty; k++) {
       S.points[k] = S.points[k+shift];
+      gpu_part_of[k] = gpu_part_of[k+shift];
       S.nei[k] = S.nei[k+shift];
       for(auto& n: S.nei[k]) if(n >= 0) n -= shift;
       for(int t: {0, 1}) S.diag[t][k] = S.diag[t][k+shift], S.rhs[t][k] = S.rhs[t][k+shift];
@@ -852,8 +1139,15 @@ void gpu_remove_failed() {
     regs[qty] = r; gpu_regions[qty] = gpu_regions[i]; qty++;
     }
   regs.resize(qty); gpu_regions.resize(qty);
-  S.points.resize(at); S.nei.resize(at);
+  S.points.resize(at); S.nei.resize(at); gpu_part_of.resize(at);
   for(int t: {0, 1}) S.diag[t].resize(at), S.rhs[t].resize(at);
+  }
+
+// the index of the given point, among the ones first..first+qty-1; the points of a region are ordered
+int gpu_ids_at(int first, int qty, ipoint p) {
+  auto b = gpu_system.points.begin() + first, e = b + qty;
+  auto it = std::lower_bound(b, e, p, [] (ipoint a, ipoint b) { return a.y != b.y ? a.y < b.y : a.x < b.x; });
+  return it != e && *it == p ? it - gpu_system.points.begin() : -1;
   }
 
 // returns true if more cuts are needed
@@ -891,6 +1185,7 @@ bool gpu_process_regions() {
       }
 
     R.solve_x();
+    R.part_of.upload(gpu_part_of);
     stage_done("solving");
     
     // get the coordinates of the pixels in the lattice, and of a number of others to find the center
@@ -907,6 +1202,11 @@ bool gpu_process_regions() {
         if(p.x % lattice_step == 0 && p.y % lattice_step == 0) ids.push_back(k);
         }
       g.lattice = size(ids) - g.first_lattice;
+      // also the points to the right and below
+      for(int j=0; j<g.lattice; j++) for(int d: {0, 3}) {
+        int k = ids[g.first_lattice + j], k2 = gpu_system.nei[k][d];
+        ids.push_back(k2 >= 0 ? k2 : k);
+        }
       }
     auto xs = R.get(0, ids), ys = R.get(1, ids);
 
@@ -922,38 +1222,136 @@ bool gpu_process_regions() {
       r.xcenter = centers[g.samples/2];
       
       // the band coordinates of the lattice
-      struct lattice_point { ipoint p; ld x, y; };
       vector<lattice_point> lattice;
-      for(int j=g.first_lattice; j<g.first_lattice+g.lattice; j++)
-        lattice.push_back({gpu_system.points[ids[j]], ((xs[2*j] - r.xcenter) + xs[2*j+1]) * acos(ld(-1)) / r.cscale, R.band_y(ys[2*j], ys[2*j+1])});
-      
-      // choose the best points, as in choose_best
-      auto bad_of = [&] (const lattice_point& l) {
-        ld y = 2 * ys[2*(g.first_lattice + (&l - &lattice[0]))] - 1;
-        return y*y + pow(l.x / acos(ld(-1)), 2) / 2;
-        };
-      vector<pair<ld, int>> order;
-      for(auto& l: lattice) order.emplace_back(bad_of(l), &l - &lattice[0]);
-      sort(order.begin(), order.end());
-      order.resize(lattice.empty() ? 0 : (lattice.size() + 2) / 3);
-      
-      vector<double> points;
-      for(auto o: order) {
-        auto& l = lattice[o.second];
-        auto& mem = last_lattice[l.p.y / lattice_step][l.p.x / lattice_step];
-        for(ld v: {l.x, l.y, mem[0], mem[1], mem[2]}) points.push_back(v);
+      std::map<ipoint, int> index_of;
+      ld xscale = acos(ld(-1)) / r.cscale;
+      for(int j=0; j<g.lattice; j++) {
+        int k = g.first_lattice + j, n = g.first_lattice + g.lattice + 2*j;
+        lattice_point l;
+        l.p = gpu_system.points[ids[k]];
+        l.x = ((xs[2*k] - r.xcenter) + xs[2*k+1]) * xscale;
+        l.y = R.band_y(ys[2*k], ys[2*k+1]);
+        // the map is conformal, so the derivatives of X are enough
+        ld d1 = (xs[2*n] - xs[2*k]) + (xs[2*n+1] - xs[2*k+1]), d2 = (xs[2*n+2] - xs[2*k]) + (xs[2*n+3] - xs[2*k+1]);
+        l.size = 1 / (std::hypot(d1, d2) * xscale * std::cosh(l.y));
+        // not known if there is nothing to the right or below
+        if(ids[n] == ids[k] || ids[n+1] == ids[k]) l.size = 0;
+        index_of[l.p] = size(lattice);
+        lattice.push_back(l);
         }
-      R.points.upload(points);
       
       stage_done("preparing alignment");
-      auto T = gpu_choose_shift(size(order));
-      stage_done("aligning");
-      auto places = R.draw(r, T, g.s, vector<int>(ids.begin() + g.first_lattice, ids.begin() + g.first_lattice + g.lattice));
       
+      // Align every part; the previous image is the most important where it is the largest, since any changes are the
+      // most visible there. Start with the largest part, and then go through the passages.
+      vector<int> lattice_part;
+      for(auto& l: lattice) lattice_part.push_back(gpu_part_of[ids[g.first_lattice + (&l - &lattice[0])]]);
+      vector<int> part_points(g.parts, 0);
+      for(int p: lattice_part) part_points[p]++;
+      struct passage { int k, k2, parts[2]; ipoint a, b; };
+      vector<passage> passages;
+      for(auto& c: g.cuts) {
+        passage p;
+        p.k = gpu_ids_at(r.first, r.qty, middle(c));
+        p.k2 = p.k < 0 ? -1 : gpu_system.nei[p.k][c.a.x == c.b.x ? 0 : 3];
+        if(p.k2 < 0) continue;
+        p.parts[0] = gpu_part_of[p.k]; p.parts[1] = gpu_part_of[p.k2];
+        p.a = c.a; p.b = c.b;
+        if(p.parts[0] != p.parts[1]) passages.push_back(p);
+        }
+      vector<transmatrix> moves(g.parts, xpush(0));
+      vector<int> origins(g.parts, 0);
+      vector<char> known(g.parts, false);
+      vector<pair<int, int>> queue;   // parts, and the ones we came from
+      queue.emplace_back(std::max_element(part_points.begin(), part_points.end()) - part_points.begin(), -1);
+      known[queue[0].first] = true;
+      for(int q=0; q<isize(queue); q++) {
+        auto [part, from] = queue[q];
+        for(auto& p: passages) for(int z: {0, 1}) if(p.parts[z] == part && !known[p.parts[!z]]) {
+          known[p.parts[!z]] = true;
+          queue.emplace_back(p.parts[!z], part);
+          }
+        vector<pair<ld, int>> order;
+        for(int j=0; j<g.lattice; j++) if(lattice_part[j] == part) order.emplace_back(-lattice[j].size, j);
+        sort(order.begin(), order.end());
+        order.resize((order.size() + 2) / 3);
+        // moves[part] describes what happens to the point of the axis which is the closest to the largest point
+        if(order.size()) origins[part] = int(floor(lattice[order[0].second].x + .5));
+        vector<lattice_point> points;
+        vector<int> position(g.lattice, -1);
+        for(auto o: order) {
+          position[o.second] = size(points);
+          points.push_back(lattice[o.second]);
+          points.back().x -= origins[part];
+          }
+        vector<pair<int, int>> next_to;
+        for(int i=0; i<isize(points); i++) for(auto dir: {ipoint(1, 0), ipoint(0, 1), ipoint(-1, 0), ipoint(0, -1)}) {
+          auto it = index_of.find(points[i].p + ipoint(dir.x * lattice_step, dir.y * lattice_step));
+          if(it != index_of.end() && position[it->second] >= 0) next_to.emplace_back(i, position[it->second]);
+          }
+        ld dist = gpu_choose_move(points, next_to, moves[part]);
+        // nothing similar in the previous frame, so avoid bending the image
+        bool fresh = dist > .3;
+        if(fresh && from >= 0) moves[part] = moves[from], origins[part] = origins[from];
+        printf("average distance: %Lf, %d points\n", dist, isize(points));
+        }
+      stage_done("aligning");
+      
+      R.set_moves(r, moves, origins);
+      if(passages.size()) {
+        // the center, a point on the other side, and the ends
+        vector<int> seam_ids, seam_parts;
+        for(auto& p: passages) {
+          for(int k: {p.k, p.k2, gpu_ids_at(r.first, r.qty, p.a), gpu_ids_at(r.first, r.qty, p.b)}) seam_ids.push_back(k), seam_parts.push_back(p.parts[0]);
+          seam_ids.push_back(p.k); seam_parts.push_back(p.parts[1]);
+          }
+        auto frames = R.place(r, seam_ids, seam_parts, false);
+        auto sxs = R.get(0, seam_ids), sys = R.get(1, seam_ids);
+        vector<vector<double>> found(g.parts);
+        for(int i=0; i<isize(passages); i++) {
+          auto& p = passages[i];
+          auto at = [&] (int j) {
+            j += 5 * i;
+            lattice_point l;
+            l.x = ((sxs[2*j] - sxs[10*i]) + (sxs[2*j+1] - sxs[10*i+1])) * xscale;
+            l.y = R.band_y(sys[2*j], sys[2*j+1]);
+            return l;
+            };
+          auto c = at(0);
+          auto e1 = seen_from(c, at(2)), e2 = seen_from(c, at(3)), across = seen_from(c, at(1));
+          // the line through e1 and e2
+          hyperpoint line;
+          for(int j=0; j<3; j++) line[j] = e1[(j+1)%3] * e2[(j+2)%3] - e1[(j+2)%3] * e2[(j+1)%3];
+          ld norm = sqrt(line[0] * line[0] + line[1] * line[1] - line[2] * line[2]);
+          // positive in parts[0]
+          if((across[0] * line[0] + across[1] * line[1] + (across[2] - 1) * line[2]) > 0) norm = -norm;
+          if(!(abs(norm) > 0) || std::isinf(norm)) continue;
+          for(auto& v: line) v /= norm;
+          auto F = frames[5*i], G = match_frames(F, frames[5*i+4], std::atan2(line[1], line[0]));
+          for(int z: {0, 1}) {
+            auto& f = found[p.parts[z]];
+            f.push_back(sxs[10*i]); f.push_back(sxs[10*i+1]); f.push_back(c.y);
+            for(ld v: line) f.push_back(z ? -v : v);
+            gpu::flatten(f, z ? G : F);
+            gpu::flatten(f, z ? F : G);
+            }
+          }
+        vector<int> first = {0};
+        vector<double> seams;
+        for(auto& f: found) {
+          seams.insert(seams.end(), f.begin(), f.end());
+          first.push_back(seams.size() / 24);
+          }
+        R.set_seams(first, seams);
+        }
+      R.draw(r, g.s);
+      
+      auto places = R.place(r, vector<int>(ids.begin() + g.first_lattice, ids.begin() + g.first_lattice + g.lattice), lattice_part, true);
       for(int j=0; j<g.lattice; j++) {
         auto p = lattice[j].p;
-        next_lattice[p.y / lattice_step][p.x / lattice_step] = hyperpoint{places[3*j], places[3*j+1], places[3*j+2]};
+        next_lattice[p.y / lattice_step][p.x / lattice_step] = hyperpoint{places[j][2], places[j][5], places[j][8]};
         }
+      next_cuts.insert(next_cuts.end(), g.cuts.begin(), g.cuts.end());
       stage_done("drawing");
       }
     gpu_regions.clear();
@@ -964,6 +1362,8 @@ bool gpu_process_regions() {
   R.out.download(pixels);
   for(int y=0; y<SY; y++) std::copy_n(&pixels[y * (size_t) SX], SX, &opixels[y][0]);
   last_lattice = next_lattice;
+  last_cuts = next_cuts;
+  next_cuts.clear();
   first_batch = true;
   return false;
   }
@@ -999,7 +1399,14 @@ void transfer_state(const string& fname, bool save) {
   else if(fread(header, sizeof(header), 1, f) != 1 || !std::equal(header, header+3, expected))
     die("this state is for other settings: " + fname);
   #if CAP_GPU
-  if(on_gpu) transfer_rows(last_lattice, f, save);
+  if(on_gpu) {
+    transfer_rows(last_lattice, f, save);
+    int qty = last_cuts.size();
+    if((save ? fwrite(&qty, sizeof(qty), 1, f) : fread(&qty, sizeof(qty), 1, f)) != 1) die("could not transfer the state");
+    last_cuts.resize(qty);
+    for(auto& c: last_cuts)
+      if((save ? fwrite(&c, sizeof(c), 1, f) : fread(&c, sizeof(c), 1, f)) != 1) die("could not transfer the state");
+    }
   else
   #endif
     transfer_rows(last_points, f, save);

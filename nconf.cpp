@@ -1856,6 +1856,9 @@ int main(int argc, char **argv) {
     else if(s == "-badapple-cut-ratio") {
       badapple_cut_ratio = atof(next_arg());
       }
+    else if(s == "-badapple-soft-cut-ratio") {
+      badapple_soft_ratio = atof(next_arg());
+      }
     else if(s == "-badapple-nopng") badapple_png = false;
     else if(s == "-badapple-encode") badapple_encode = next_arg();
     else if(s == "-badapple-load-state") badapple_load = next_arg();

@@ -416,6 +416,7 @@ struct renderer {
   vector<region> regions;
   
   buffer steps, periods, position, out, images[2], chunks, index, result, candidates, points, xmats;
+  buffer part_of, index_parts, seam_first, seams;
   int width[2], height[2], nperiods;
   vector<transmatrix> period_matrices;
   
@@ -531,34 +532,61 @@ struct renderer {
     return res;
     }
   
-  // Draw the region with the given image, moved by T. Returns the locations of the given points, 3 numbers each.
-  vector<double> draw(const region& r, const transmatrix& T, int image, const vector<int>& ids) {
+  // the scale and the range of the integer coordinates, for the last region given to set_moves
+  ld xscale;
+  int xmin, xcount;
+  
+  // The i-th part of the region will be moved by moves[i], given at the point origins[i] of the axis of the band; any error
+  // grows exponentially with the distance, so this should be close to the part. There are no passages between them yet.
+  void set_moves(const region& r, const vector<transmatrix>& moves, const vector<int>& origins) {
     static const ld pi = acos(ld(-1));
-    ld xscale = pi / r.cscale;
+    xscale = pi / r.cscale;
     int lo = floor(-r.xcenter * xscale) - 1, hi = ceil((1 - r.xcenter) * xscale) + 1;
-    vector<transmatrix> mats(hi - lo + 1);
-    mats[-lo] = reperiod(T, period_matrices);
-    for(int dir: {-1, 1}) for(int i=dir; i>=lo && i<=hi; i+=dir) {
-      auto& M = mats[i-lo];
-      M = mul(mats[i-dir-lo], xpush(dir));
-      fixmatrix(M);
-      M = reperiod(M, period_matrices);
-      }
+    xmin = lo; xcount = hi - lo + 1;
     vector<double> data;
-    for(auto& M: mats) flatten(data, M);
+    for(int p=0; p<isize(moves); p++) {
+      vector<transmatrix> mats(xcount);
+      int origin = max(lo, min(hi, origins[p]));
+      mats[origin-lo] = reperiod(moves[p], period_matrices);
+      for(int dir: {-1, 1}) for(int i=origin+dir; i>=lo && i<=hi; i+=dir) {
+        auto& M = mats[i-lo];
+        M = mul(mats[i-dir-lo], xpush(dir));
+        fixmatrix(M);
+        M = reperiod(M, period_matrices);
+        }
+      for(auto& M: mats) flatten(data, M);
+      }
     xmats.upload(data);
+    set_seams(vector<int>(moves.size() + 1, 0), {});
+    }
+  
+  // see 'soft cuts' in gpu_kernels.cpp
+  void set_seams(const vector<int>& first, const vector<double>& data) {
+    seam_first.upload(first);
+    seams.upload(data);
+    }
+  
+  // the frames at the given points, moved by the given parts
+  vector<transmatrix> place(const region& r, const vector<int>& ids, const vector<int>& parts, bool blend) {
     auto& S = solver;
-    run("draw_map", r.qty, r.first, S.levels[0].nei, position, S.hi[0], S.lo[0], S.hi[1], S.lo[1], 
-      double(r.xcenter), double(xscale), lo, isize(mats), xmats, nperiods, periods, steps, 
-      images[image], width[image], height[image], out);
-    
-    vector<double> res(3 * ids.size());
+    vector<double> data(9 * ids.size());
     index.upload(ids);
-    result.need(res.size() * sizeof(double));
-    run("place_points", size(ids), index, S.hi[0], S.lo[0], S.hi[1], S.lo[1], 
-      double(r.xcenter), double(xscale), lo, isize(mats), xmats, nperiods, periods, steps, result);
-    result.download(res);
+    index_parts.upload(parts);
+    result.need(data.size() * sizeof(double));
+    run("place_points", size(ids), index, index_parts, int(blend), seam_first, seams, S.hi[0], S.lo[0], S.hi[1], S.lo[1], 
+      double(r.xcenter), double(xscale), xmin, xcount, xmats, nperiods, periods, steps, result);
+    result.download(data);
+    vector<transmatrix> res(ids.size());
+    for(int i=0; i<isize(data); i++) res[i/9][i%9] = data[i];
     return res;
+    }
+  
+  // draw the region with the given image
+  void draw(const region& r, int image) {
+    auto& S = solver;
+    run("draw_map", r.qty, r.first, S.levels[0].nei, position, part_of, seam_first, seams, S.hi[0], S.lo[0], S.hi[1], S.lo[1], 
+      double(r.xcenter), double(xscale), xmin, xcount, xmats, nperiods, periods, steps, 
+      images[image], width[image], height[image], out);
     }
   };
 

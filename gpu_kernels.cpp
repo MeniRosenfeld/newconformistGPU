@@ -353,20 +353,91 @@ FN double band_y(double z, int over) {
   return over ? y : -y;
   }
 
-// the locations of the given points, in Minkowski coordinates
-KERNEL place_points(int n, GLOBAL const int *index, 
+// --- soft cuts ---
+// A region can consist of parts which are moved in different ways. There is a passage between adjacent parts,
+// and the images on its two sides are blended there, by going from one location to the other one.
+// For every part p, seams[seam_first[p]] .. seams[seam_first[p+1]-1] describe its passages, as seen from it:
+// 0-2: the coordinates of the center of the passage (X as two numbers; the band coordinate y)
+// 3-5: the line through the center, across the passage: the product with it is sinh(distance), positive in this part
+// 6-14, 15-23: the image of the frame at the center, for this part and for the other one
+#define SEAM 24
+#define SEAM_WIDTH 1.5
+
+// The point (x,y), as seen from the center of the passage. This is ypush(-a) * xpush(dx) * ypush(y) * center, where a is
+// the coordinate of the center.
+FN void seen_from_seam(GLOBAL const double *seam, dd x, double y, double xscale, double *v) {
+  double dx = dd_sub(x, make_dd(seam[0], seam[1])).hi * xscale, a = seam[2];
+  double h = sinh(dx/2), vz = cosh(y);
+  h = 2 * h * h * vz;
+  v[0] = sinh(dx) * vz;
+  v[1] = sinh(y - a) - h * sinh(a);
+  v[2] = cosh(y - a) + h * cosh(a);
+  }
+
+FN double seam_distance(GLOBAL const double *seam, const double *v) {
+  return asinh(v[0] * seam[3] + v[1] * seam[4] + v[2] * seam[5]);
+  }
+
+// the passage which the given point is in, or -1
+FN int find_seam(int part, dd x, double y, double xscale, GLOBAL const int *seam_first, GLOBAL const double *seams) {
+  int best = -1;
+  double best_distance = SEAM_WIDTH, v[3];
+  for(int i=seam_first[part]; i<seam_first[part+1]; i++) {
+    seen_from_seam(seams + SEAM*i, x, y, xscale, v);
+    double d = fabs(seam_distance(seams + SEAM*i, v));
+    if(d < best_distance) best_distance = d, best = i;
+    }
+  return best;
+  }
+
+// the image of the point (x,y) in the given passage
+FN void blended_point(GLOBAL const double *seam, dd x, double y, double xscale, double *res) {
+  double v[3];
+  seen_from_seam(seam, x, y, xscale, v);
+  double here[3], there[3];
+  for(int i=0; i<3; i++) {
+    here[i] = there[i] = 0;
+    for(int j=0; j<3; j++) here[i] += seam[6+3*i+j] * v[j], there[i] += seam[15+3*i+j] * v[j];
+    }
+  // the two locations are less similar far from the center of the passage; the tiles are small there, so it is better to
+  // switch quickly than to stretch them
+  double cd = here[2] * there[2] - here[0] * there[0] - here[1] * there[1], width = SEAM_WIDTH;
+  double d = cd > 1 ? acosh(cd) : 0;
+  if(d > .4) width *= d < .9 ? (.95 - d) / .55 : .05 / .55;
+  double t = seam_distance(seam, v) / (2 * width) + .5;
+  if(!(t > 0)) t = 0;
+  if(t > 1) t = 1;
+  t = t * t * t * (10 + t * (6 * t - 15));
+  for(int i=0; i<3; i++) res[i] = t * here[i] + (1-t) * there[i];
+  double norm = 1 / sqrt(res[2] * res[2] - res[0] * res[0] - res[1] * res[1]);
+  for(int i=0; i<3; i++) res[i] *= norm;
+  }
+
+// For the given points: the matrices of the frames there, 9 numbers each. The third column is the location. 
+// If blend is 0, passages are ignored. parts[k] is the part which moves the k-th point.
+KERNEL place_points(int n, GLOBAL const int *index, GLOBAL const int *parts, int blend, 
+  GLOBAL const int *seam_first, GLOBAL const double *seams, 
   GLOBAL const double *xhi, GLOBAL const double *xlo, GLOBAL const double *yhi, GLOBAL const double *ylo,
   double xcenter, double xscale, int xmin, int xcount, GLOBAL const double *xmats,
   int nperiods, GLOBAL const double *periods, GLOBAL const double *steps, GLOBAL double *res) {
   START
   int id = index[k], over = yhi[id] > .5;
+  dd x = make_dd(xhi[id], xlo[id]);
   double y = band_y(safe_distance(yhi[id], ylo[id], over), over);
-  mat M = locate_point(make_dd(xhi[id], xlo[id]), y, xcenter, xscale, xmin, xcount, xmats, nperiods, periods, steps);
-  for(int i=0; i<3; i++) res[3*k+i] = M.m[3*i+2];
+  mat M = locate_point(x, y, xcenter, xscale, xmin, xcount, xmats + 9 * (size_t) xcount * parts[k], nperiods, periods, steps);
+  int seam = blend ? find_seam(parts[k], x, y, xscale, seam_first, seams) : -1;
+  if(seam >= 0) {
+    double p[3];
+    blended_point(seams + SEAM*seam, x, y, xscale, p);
+    for(int i=0; i<3; i++) M.m[3*i+2] = p[i];
+    M = mat_reduce(M, nperiods, periods);
+    }
+  for(int i=0; i<9; i++) res[9*k+i] = M.m[i];
   }
 
 // Draw the points first .. first+n-1, using 4x4 samples for each. The samples are close to each other, so we need the higher precision only once.
-KERNEL draw_map(int n, int first, GLOBAL const int *nei, GLOBAL const int *position,
+KERNEL draw_map(int n, int first, GLOBAL const int *nei, GLOBAL const int *position, GLOBAL const int *part_of,
+  GLOBAL const int *seam_first, GLOBAL const double *seams, 
   GLOBAL const double *xhi, GLOBAL const double *xlo, GLOBAL const double *yhi, GLOBAL const double *ylo,
   double xcenter, double xscale, int xmin, int xcount, GLOBAL const double *xmats,
   int nperiods, GLOBAL const double *periods, GLOBAL const double *steps, 
@@ -385,7 +456,21 @@ KERNEL draw_map(int n, int first, GLOBAL const int *nei, GLOBAL const int *posit
   dd x0 = make_dd(xhi[id], xlo[id]);
   int over = yhi[id] > .5;
   double z0 = safe_distance(yhi[id], ylo[id], over), y = band_y(z0, over);
-  mat M = locate_point(x0, y, xcenter, xscale, xmin, xcount, xmats, nperiods, periods, steps);
+  int part = part_of[id], seam = find_seam(part, x0, y, xscale, seam_first, seams);
+  mat M;
+  if(seam < 0) M = locate_point(x0, y, xcenter, xscale, xmin, xcount, xmats + 9 * (size_t) xcount * part, nperiods, periods, steps);
+  else {
+    // the columns are: how the location changes when we go right and down, and the location
+    double p[3], q[3];
+    blended_point(seams + SEAM*seam, x0, y, xscale, p);
+    for(int j=0; j<3; j++) M.m[3*j+2] = p[j];
+    for(int i=0; i<2; i++) {
+      int c1 = c[i+1], over1 = yhi[c1] > .5;
+      blended_point(seams + SEAM*seam, make_dd(xhi[c1], xlo[c1]), band_y(safe_distance(yhi[c1], ylo[c1], over1), over1), xscale, q);
+      for(int j=0; j<3; j++) M.m[3*j+i] = q[j] - p[j];
+      }
+    M = mat_reduce(M, nperiods, periods);
+    }
   
   float F[9];
   for(int i=0; i<9; i++) F[i] = M.m[i];
@@ -416,6 +501,7 @@ KERNEL draw_map(int n, int first, GLOBAL const int *nei, GLOBAL const int *posit
     float q0 = s * sh * vy + s * ch * vz;
     float q1 = (1 - 2*hs*hs) * vy - 2*hc*hs * vz;
     float q2 = 2*hc*hs * vy + (1 + 2*hc*hc) * vz;
+    if(seam >= 0) q0 = fx, q1 = fy, q2 = 1;
     float p0 = F[0]*q0 + F[1]*q1 + F[2]*q2;
     float p1 = F[3]*q0 + F[4]*q1 + F[5]*q2;
     float p2 = F[6]*q0 + F[7]*q1 + F[8]*q2;

@@ -221,6 +221,11 @@ is not in `/usr/local/cuda`); it is the one to use in WSL2, where NVIDIA usually
 `-badapple-cut-ratio <ratio>`: a region is cut if going around it is this many times longer than the cut. The default is 20; use a larger number to get fewer cuts. Regions with holes
 are always cut, and so are the ones with branches so long that the computations would not be precise enough. Using `-edge-boundary` is recommended with large values.
 
+`-badapple-soft-cut-ratio <ratio>`: (needs `-solver gpu`) use this together with a large `-badapple-cut-ratio`, so that large regions are not cut, but the image still does not jump between frames.
+A single map cannot follow all of a large region when its shape changes. So, the region is divided into parts in its narrow passages (chosen like the cuts above, but with this ratio), every part is moved in
+the way which matches the previous frame, and the tiles in the passages are bent a bit so that the image remains continuous. 8 is a good value; larger = fewer parts, but more movement,
+and values below 6 bend the image in visible places. This works best with images having the symmetries of the {7,3} tiling, such as the ones created by `make-tiling.py`.
+
 `-badapple-min-region <pixels>`: smaller regions are not mapped (default: 100 pixels at the height of 360, more in larger outputs).
 
 `-badapple-encode <options>`: the options of ffmpeg used when creating the output (default: `"-pix_fmt yuv420p -codec:v libx264"`).
