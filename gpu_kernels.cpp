@@ -400,7 +400,7 @@ KERNEL draw_map(int n, int first, GLOBAL const int *nei, GLOBAL const int *posit
   float ch = cosh(y), sh = sinh(y);
   float half_pi_z = z0 * 1.57079632679489661923, tan0 = tan(z0 * 1.57079632679489661923);
   
-  uint total[4];
+  float total[4];
   for(int p=0; p<4; p++) total[p] = 0;
   
   for(int b=0; b<4; b++) for(int a=0; a<4; a++) {
@@ -419,18 +419,29 @@ KERNEL draw_map(int n, int first, GLOBAL const int *nei, GLOBAL const int *posit
     float p0 = F[0]*q0 + F[1]*q1 + F[2]*q2;
     float p1 = F[3]*q0 + F[4]*q1 + F[5]*q2;
     float p2 = F[6]*q0 + F[7]*q1 + F[8]*q2;
-    int px = (1 + p0 / (1+p2)) * height * .5f;
-    int py = (1 + p1 / (1+p2)) * height * .5f;
-    if(px < 0) px = 0;
-    if(py < 0) py = 0;
-    if(px >= width) px = width - 1;
-    if(py >= height) py = height - 1;
-    uint col = image[(size_t) py * width + px];
-    for(int p=0; p<4; p++) total[p] += (col >> (8*p)) & 255;
+    // interpolate between the pixels of the image, so that it can be magnified
+    float px = (1 + p0 / (1+p2)) * height * .5f - .5f;
+    float py = (1 + p1 / (1+p2)) * height * .5f - .5f;
+    if(!(px > 0)) px = 0;
+    if(!(py > 0)) py = 0;
+    int ix = px, iy = py;
+    if(ix > width-2) ix = width-2;
+    if(iy > height-2) iy = height-2;
+    float ax = px - ix, ay = py - iy;
+    if(ax > 1) ax = 1;
+    if(ay > 1) ay = 1;
+    size_t at = (size_t) iy * width + ix;
+    uint c00 = image[at], c10 = image[at+1], c01 = image[at+width], c11 = image[at+width+1];
+    for(int p=0; p<4; p++) {
+      int sh = 8*p;
+      float top = ((c00 >> sh) & 255) * (1-ax) + ((c10 >> sh) & 255) * ax;
+      float bottom = ((c01 >> sh) & 255) * (1-ax) + ((c11 >> sh) & 255) * ax;
+      total[p] += top * (1-ay) + bottom * ay;
+      }
     }
   
   uint res = 0;
-  for(int p=0; p<4; p++) res |= ((total[p] + 8) / 16) << (8*p);
+  for(int p=0; p<4; p++) res |= ((uint) (total[p] / 16 + .5f)) << (8*p);
   out[position[id]] = res;
   }
 )KERNELS"
