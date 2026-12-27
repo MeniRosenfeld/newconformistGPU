@@ -2,14 +2,14 @@
 #  // zebra: 6*fivecells
 #  // reptiles: 3*fivecells
 
-nconf: nconf.cpp mat.cpp zebra.cpp triangle.cpp btd.cpp spiral.cpp automapper.cpp quincunx.cpp badapple.cpp solver.cpp graph2.h
+nconf: nconf.cpp mat.cpp zebra.cpp triangle.cpp btd.cpp spiral.cpp automapper.cpp quincunx.cpp badapple.cpp solver.cpp multigrid.cpp graph2.h
 	g++ nconf.cpp -o nconf -lgd -lSDL -O3 -std=c++1z -Wall -Wextra
 
 # much faster mapping, needs CHOLMOD (libsuitesparse-dev in Debian/Ubuntu)
-nconf-cholmod: nconf.cpp mat.cpp zebra.cpp triangle.cpp btd.cpp spiral.cpp automapper.cpp quincunx.cpp badapple.cpp solver.cpp graph2.h
+nconf-cholmod: nconf.cpp mat.cpp zebra.cpp triangle.cpp btd.cpp spiral.cpp automapper.cpp quincunx.cpp badapple.cpp solver.cpp multigrid.cpp graph2.h
 	g++ nconf.cpp -o nconf-cholmod -DCAP_CHOLMOD=1 -lgd -lSDL -lcholmod -O3 -std=c++1z -Wall -Wextra
 
-nconf-debug: nconf.cpp mat.cpp zebra.cpp triangle.cpp btd.cpp spiral.cpp automapper.cpp quincunx.cpp badapple.cpp solver.cpp graph2.h
+nconf-debug: nconf.cpp mat.cpp zebra.cpp triangle.cpp btd.cpp spiral.cpp automapper.cpp quincunx.cpp badapple.cpp solver.cpp multigrid.cpp graph2.h
 	g++ nconf.cpp -o nconf-debug -lgd -lSDL -g -std=c++1z
 
 elegant-cat-outside.map: nconf

@@ -200,7 +200,7 @@ projection. See [here](https://twitter.com/ZenoRogue/status/1145454607298174981)
 in Debian and Ubuntu) instead of the simple Gaussian elimination described above. This is much faster for large images, and more accurate. The BLAS library should be told to use a single
 thread, e.g., with `OPENBLAS_NUM_THREADS=1`; run several processes in parallel instead.
 
-`-solver <builtin|cholmod>`: choose the solver.
+`-solver <builtin|multigrid|cholmod>`: choose the solver. The `multigrid` solver is about as fast as `cholmod` for large images, uses less memory, and is available in every build.
 
 `tests/shapes.sh` and `tests/compare_maps.py` can be used to compare the results.
 

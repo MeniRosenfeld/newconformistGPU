@@ -226,7 +226,7 @@ struct cholmod_backend : solver_backend {
   };
 #endif
 
-enum class solver_type { builtin, cholmod };
+enum class solver_type { builtin, multigrid, cholmod };
 
 #if CAP_CHOLMOD
 solver_type solver = solver_type::cholmod;
@@ -236,6 +236,7 @@ solver_type solver = solver_type::builtin;
 
 void set_solver(const string& s) {
   if(s == "builtin") solver = solver_type::builtin;
+  else if(s == "multigrid") solver = solver_type::multigrid;
   #if CAP_CHOLMOD
   else if(s == "cholmod") solver = solver_type::cholmod;
   #endif

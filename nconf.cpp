@@ -790,13 +790,19 @@ int draw_each = 100;
 }
 
 #include "solver.cpp"
+#include "multigrid.cpp"
 
 namespace nconf {
 
 void computemap(pointmap& ptmap) {
 
-  #if CAP_CHOLMOD
   // the sparse solvers do not support pretty_borders
+  if(solver == solver_type::multigrid && !pretty_borders) {
+    multigrid_backend backend;
+    computemap_sparse(ptmap, backend);
+    return;
+    }
+  #if CAP_CHOLMOD
   if(solver == solver_type::cholmod && !pretty_borders) {
     cholmod_backend backend;
     computemap_sparse(ptmap, backend);
