@@ -15,6 +15,8 @@
 
 #include <atomic>
 #include <chrono>
+#include <csignal>
+#include <mutex>
 #include <thread>
 
 #if CAP_CHOLMOD

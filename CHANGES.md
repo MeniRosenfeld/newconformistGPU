@@ -73,6 +73,7 @@ In the order of commits. Many of them can be used without the later ones, so the
 | `4bacca4` | Bad Apple maker on the GPU: soft cuts, better alignment |
 | `abcc132` | Bad Apple maker: ignoring specks |
 | the commit after `b6cc17f` | Bad Apple maker: cutting all the holes at once, fewer and better cuts of deep branches; using many CPU threads |
+| the next one | Bad Apple maker: showing the progress, and detecting that the program is stuck |
 
 All the options are listed in [docs/bad-apple.md](docs/bad-apple.md#all-options), where the original ones are marked, and in [docs/solvers.md](docs/solvers.md). How the solvers and the GPU code are organized is described
 [there too](docs/solvers.md#for-developers).

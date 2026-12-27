@@ -66,6 +66,83 @@ const ld max_depth = 33;
 // regions with fewer pixels are not mapped; 0 = the same proportion as 100 pixels at the height of 360
 int badapple_min_region = 0;
 
+// Every progress_interval seconds, print what is done to stderr. This is done by a separate thread, so we can also see
+// where the program is stuck, if it is. progress_end is the end of the whole video, if this is only a part of it.
+int progress_interval = 0, progress_end = 0;
+
+// with the GPU: if nothing is finished for this many seconds, exit with the code stuck_exit_code, so that the script can try again; 0 = wait forever
+int stuck_limit = 0;
+const int stuck_exit_code = 3;
+
+// the processes running ffmpeg; each of them is in its own process group
+int input_process = 0, output_process = 0;
+
+struct progress_data {
+  std::mutex lock;
+  int from, to, frame;
+  bool finished = false;
+  string last_stage;
+  std::chrono::steady_clock::time_point start, frame_start, stage_time;
+  } progress;
+
+void report_stage(const char *what) {
+  std::lock_guard<std::mutex> g(progress.lock);
+  progress.last_stage = what;
+  progress.stage_time = std::chrono::steady_clock::now();
+  // so that the log shows where we are
+  fflush(stdout);
+  }
+
+string nice_time(double seconds) {
+  int s = seconds;
+  char buf[64];
+  if(s < 120) sprintf(buf, "%d s", s);
+  else if(s < 7200) sprintf(buf, "%d min", s / 60);
+  else sprintf(buf, "%d h %d min", s / 3600, s / 60 % 60);
+  return buf;
+  }
+
+void progress_thread() {
+  // the time when the computer was asleep does not count here
+  double idle = 0, waiting = 0;
+  auto last = std::chrono::steady_clock::now(), last_stage_time = last;
+  while(true) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    std::lock_guard<std::mutex> g(progress.lock);
+    auto& p = progress;
+    if(p.finished) return;
+    auto now = std::chrono::steady_clock::now();
+    auto since = [&] (std::chrono::steady_clock::time_point t) { return std::chrono::duration<double>(now - t).count(); };
+    double passed = min(since(last), 2.);
+    last = now;
+    waiting += passed; idle += passed;
+    if(p.stage_time != last_stage_time) last_stage_time = p.stage_time, idle = 0;
+    if(stuck_limit && idle > stuck_limit) {
+      fprintf(stderr, "stuck in frame %d: nothing done for %s after '%s'\n", p.frame, nice_time(idle).c_str(), p.last_stage.c_str());
+      if(input_process > 0) kill(-input_process, SIGKILL);
+      if(output_process > 0) kill(-output_process, SIGKILL);
+      _exit(stuck_exit_code);
+      }
+    if(waiting < progress_interval) continue;
+    waiting = 0;
+    
+    char clock[16];
+    time_t t = time(nullptr);
+    strftime(clock, sizeof(clock), "%H:%M:%S", localtime(&t));
+    int done = p.frame - p.from, end = max(p.to, progress_end);
+    string s = string(clock) + " frame " + std::to_string(p.frame) + ", " + std::to_string(done) + " of " + std::to_string(p.to - p.from) + " done";
+    if(done) {
+      double speed = std::chrono::duration<double>(p.frame_start - p.start).count() / done;
+      char buf[64];
+      sprintf(buf, " (%.1f%%), %.1f s per frame, ", done * 100. / (p.to - p.from), speed);
+      s += buf + nice_time(max(0., speed * (p.to - p.frame) - since(p.frame_start))) + " left";
+      if(end > p.to) s += ", " + nice_time(speed * (end - p.frame)) + " for the whole video";
+      }
+    if(idle > 60) s += "; nothing new for " + nice_time(idle) + " after '" + p.last_stage + "'";
+    fprintf(stderr, "%s\n", s.c_str());
+    }
+  }
+
 // how long the parts of processing a frame take
 std::map<string, double> stage_times;
 
@@ -75,6 +152,7 @@ void stage_done(const char *what) {
   auto now = std::chrono::steady_clock::now();
   if(what) stage_times[what] += std::chrono::duration<double>(now - last).count();
   last = now;
+  if(progress_interval) report_stage(what ? what : "reading the frame");
   }
 
 // save every frame as testing*.png too
@@ -735,6 +813,11 @@ struct region_shape {
 void gpu_add_region(const vector<ipoint>& pixels, int s, region_shape&& shape);
 #endif
 
+// how many times we had to cut the regions of this frame again, because they were too deep; after this many times, just
+// leave the points which are too deep without tiles
+int cutting_rounds;
+const int max_cutting_rounds = 6;
+
 void split_and_process(const vector<ipoint>& origpixels, int s) {
 
   // the rectangle containing all the pixels
@@ -873,6 +956,7 @@ void process_frame() {
   remove_specks();
   
   which_side = {2};
+  cutting_rounds = 0;
   
   sideno = 0;
   
@@ -1335,7 +1419,7 @@ bool gpu_process_regions() {
       auto& r = R.regions[i];
       auto& g = gpu_regions[i];
       g.failed = false;
-      if(r.depth > gpu::max_depth && g.can_cut) {
+      if(r.depth > gpu::max_depth && g.can_cut && cutting_rounds < max_cutting_rounds) {
         printf("region of %d points has depth %Lf, needs to be cut\n", r.qty, r.depth);
         sideno = g.sideno;
         cut_deep_branches(g, r.too_deep);
@@ -1343,6 +1427,7 @@ bool gpu_process_regions() {
         }
       }
     if(more_cuts) {
+      cutting_rounds++;
       gpu_remove_failed();
       return true;
       }
@@ -1399,6 +1484,8 @@ bool gpu_process_regions() {
         l.size = 1 / (std::hypot(d1, d2) * xscale * std::cosh(l.y));
         // not known if there is nothing to the right or below
         if(ids[n] == ids[k] || ids[n+1] == ids[k]) l.size = 0;
+        // too deep to be known, and not visible; the coordinates could be even infinite, so they must not be used
+        if(!(abs(l.y) < gpu::max_depth + 5) || !(l.size > 0)) l.size = l.y = 0;
         index_of[l.p] = size(lattice);
         lattice.push_back(l);
         }
@@ -1435,7 +1522,7 @@ bool gpu_process_regions() {
           queue.emplace_back(p.parts[!z], part);
           }
         vector<pair<ld, int>> order;
-        for(int j=0; j<g.lattice; j++) if(lattice_part[j] == part) order.emplace_back(-lattice[j].size, j);
+        for(int j=0; j<g.lattice; j++) if(lattice_part[j] == part && lattice[j].size > 0) order.emplace_back(-lattice[j].size, j);
         sort(order.begin(), order.end());
         order.resize((order.size() + 2) / 3);
         // moves[part] describes what happens to the point of the axis which is the closest to the largest point
@@ -1481,6 +1568,8 @@ bool gpu_process_regions() {
             return l;
             };
           auto c = at(0);
+          // too deep to be visible
+          if(!(abs(c.y) < gpu::max_depth + 5)) continue;
           auto e1 = seen_from(c, at(2)), e2 = seen_from(c, at(3)), across = seen_from(c, at(1));
           // the line through e1 and e2
           hyperpoint line;
@@ -1610,6 +1699,8 @@ void badapple(int fbase, int froof, const char *outfile) {
     }
 
   int pid = fork();
+  if(pid >= 0) setpgid(pid, 0);
+  input_process = pid;
   fflush(stdout);
 
   fprintf(stderr, "pipe is %d:%d\n", tab[0], tab[1]);
@@ -1637,6 +1728,8 @@ void badapple(int fbase, int froof, const char *outfile) {
     }
   
   int pid_out = fork();
+  if(pid_out >= 0) setpgid(pid_out, 0);
+  output_process = pid_out;
   if(pid_out == 0) {
     // the input process should be stopped when the main process closes this
     ::close(tab[0]);
@@ -1664,6 +1757,16 @@ void badapple(int fbase, int froof, const char *outfile) {
   
   if(badapple_load != "") transfer_state(badapple_load, false);
   
+  progress.from = progress.frame = fbase; progress.to = froof;
+  progress.start = progress.frame_start = progress.stage_time = std::chrono::steady_clock::now();
+  progress.last_stage = "starting";
+  #if CAP_GPU
+  if(!use_gpu())
+  #endif
+    stuck_limit = 0;
+  std::thread reporter;
+  if(progress_interval) reporter = std::thread(progress_thread);
+  
   for(int i=fbase; i<froof; i++) {
   
     // auto oipixels = ipixels;
@@ -1671,6 +1774,12 @@ void badapple(int fbase, int froof, const char *outfile) {
     bool eof = false;
     for(int y=0; y<orig_sy; y++) if(read_all(tab[0], &ipixels[y][0], 4 * orig_sx)) eof = true;
     if(eof) { printf("the input ends at frame %d\n", i); break; }
+    
+    if(i == fbase) {
+      // finding the first frame could take a while
+      std::lock_guard<std::mutex> g(progress.lock);
+      progress.start = progress.frame_start = std::chrono::steady_clock::now();
+      }
     
     // if(i < 150 || i >= 180) continue;
     // if(i != 571) continue;
@@ -1689,6 +1798,12 @@ void badapple(int fbase, int froof, const char *outfile) {
     for(auto& p: stage_times) printf(" %s %.3f", p.first.c_str(), p.second);
     printf("\n");
 
+    {
+      std::lock_guard<std::mutex> g(progress.lock);
+      progress.frame = i + 1;
+      progress.frame_start = std::chrono::steady_clock::now();
+      }
+
     if(!badapple_png) continue;
     printf("test export\n");
     for(int y=0; y<SY; y++)
@@ -1699,6 +1814,11 @@ void badapple(int fbase, int froof, const char *outfile) {
     }
   
   if(badapple_save != "") transfer_state(badapple_save, true);
+  
+  if(progress_interval) {
+    { std::lock_guard<std::mutex> g(progress.lock); progress.finished = true; }
+    reporter.join();
+    }
   
   video_out = 0;
   

@@ -97,7 +97,10 @@ time. In WSL2, `nvidia-smi` shows how much it is used; the list of processes in 
 
 ### 4. The whole video
 
-Run the same command without `FROM` and `TO`. `badapple-render.sh` (added) renders the video in parts of 600 frames (change this with `PART=<frames>`):
+Run the same command without `FROM` and `TO`. `badapple-render.sh` (added) renders the video in parts of 300 frames (change this with `PART=<frames>`):
+
+* Every minute (`PROGRESS=<seconds>`), it prints how much is done, the time per frame, and the estimated remaining time, for the current part and for the whole video.
+* If the GPU version does nothing for 20 minutes (`STUCK=<seconds>`, 0 to turn this off), the part is started again, up to twice. The log of the failed attempt is kept in `part-*.stuck-*.log`; its end shows what was done last.
 
 * If it is interrupted, run the same command again: the finished parts are kept. There is no jump between the parts.
 * **After changing any options or the program, use a new directory** (copy the two patterns there). Otherwise the parts finished earlier would be used as they are.
@@ -163,6 +166,7 @@ These were not described in the original documentation, so the descriptions are 
 | `-badapple-min-region <pixels>` | 100 * | Regions with fewer pixels are left without tiles. |
 | `-badapple-encode <options>` | `"-pix_fmt yuv420p -codec:v libx264"` | The options given to ffmpeg for the output. |
 | `-badapple-nopng` | off | Do not save every frame as `testing*.png`. |
+| `-badapple-progress <seconds> <end> <limit>` | off | Print the progress to stderr every `<seconds>`; `<end>` is the last frame of the whole video, if only a part of it is rendered now. With the GPU, exit with the code 3 if nothing is done for `<limit>` seconds (0 = never). |
 | `-badapple-save-state <file>`, `-badapple-load-state <file>` | | Remember where the tiles were after the last frame, and continue from there. This is what `badapple-render.sh` uses to connect the parts. |
 
 (*) at the height of 360; larger in larger outputs. The width of the cuts is proportional to the height, and the other two are areas, so they are proportional to its square. The values 3, 20 and 100 come from the
@@ -170,6 +174,7 @@ original program, where they could not be changed.
 
 ## Problems and solutions
 
+* **The rendering stops for no reason**: turn off sleep mode in Windows for the time of the rendering; the GPU might not work in WSL2 after waking up. Then run the same command again.
 * **The tiles jump between frames**: use soft cuts, or a lower `-badapple-cut-ratio`.
 * **White or black lines without tiles**: these are the cuts. Make them thinner with `-badapple-cut`.
 * **Small blocks without tiles near the edges**: cuts caused by noise in the video. Increase `-badapple-min-speck`. The number of cuts can be checked with `grep -c "removing line" render/part-*.log`.
