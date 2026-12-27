@@ -60,7 +60,7 @@ void build_system(pointmap& ptmap, stencil_system& sys) {
   for(int k=0; k<N; k++) {
     auto xy = sys.points[k];
     auto type = ptmap[xy].type;
-    int xp = 0;
+    int xp = 0, yp = 0, bw = edge_boundary ? 2 : 1;
     ld bx = 0, by = 0;
     for(int d=0; d<4; d++) {
       auto& p2 = ptmap[xy + dv[d]];
@@ -69,12 +69,13 @@ void build_system(pointmap& ptmap, stencil_system& sys) {
       if(p2.type == ptype::right_inf) bx += 1;
       if(type == ptype::inside_left_up && p2.type == ptype::inside_left_down) bx += 1;
       if(type == ptype::inside_left_down && p2.type == ptype::inside_left_up) bx -= 1;
-      if(p2.type == ptype::bottom) by += 1;
-      else if(infinitary(p2.type)) by += .5;
+      yp += (p2.type == ptype::top || p2.type == ptype::bottom || infinitary(p2.type)) ? bw : 1;
+      if(p2.type == ptype::bottom) by += bw;
+      else if(infinitary(p2.type)) by += bw * .5;
       else if(p2.type != ptype::top && !inner(p2.type)) by += p2.x[1];
       }
     sys.diag[0][k] = xp; sys.rhs[0][k] = bx;
-    sys.diag[1][k] = 4;  sys.rhs[1][k] = by;
+    sys.diag[1][k] = yp; sys.rhs[1][k] = by;
     }
 
   // X is determined only up to a constant in components not touching left_inf or right_inf

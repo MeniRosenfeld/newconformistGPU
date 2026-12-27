@@ -651,6 +651,12 @@ array<ipoint, 4> find_neighbors(pointmap& ptmap, ipoint xy) {
 
 bool pretty_borders = false;
 
+// The equations for X work as if the boundary was at the edge of the last inner pixel, while the ones
+// for Y have the boundary values in the centers of the outer pixels. So, for Y, a limb of width w looks
+// like it had width w+1, and the image is more and more distorted as we go deeper into it. If this is
+// set, the boundary for Y is at the edges of pixels too.
+bool edge_boundary = false;
+
 vector<ipoint> allpoints;
 
 void build_equations(pointmap& ptmap, int i, bool fast) {
@@ -691,13 +697,20 @@ void build_equations(pointmap& ptmap, int i, bool fast) {
         }
       }
     if(i == 1) {
+      // the edge is twice as close as the center of the neighbor
+      int bw = edge_boundary ? 2 : 1;
+      int yp = 0;
+      for(auto np: nei) {
+        auto t = ptmap[np].type;
+        yp += (t == ptype::top || t == ptype::bottom || infinitary(t)) ? bw : 1;
+        }
       for(auto np: nei) {
         auto& p2 = ptmap[np];
         if(p2.type == ptype::top) p.bonus += 0; 
-        else if(p2.type == ptype::bottom) p.bonus += 1./4; 
-        else if(infinitary(p2.type)) p.bonus += 1./8;
+        else if(p2.type == ptype::bottom) p.bonus += ld(bw)/yp;
+        else if(infinitary(p2.type)) p.bonus += ld(bw)/(2*yp);
         else {
-          p.eqs.emplace_back(&p2, 1./4);
+          p.eqs.emplace_back(&p2, ld(1)/yp);
           }
         }
       }
@@ -1622,6 +1635,7 @@ int main(int argc, char **argv) {
     else if(s == "-q") draw_progress = false, text_progress = false;
     else if(s == "-qt") text_progress = false;
     else if(s == "-qd") draw_progress = false;
+    else if(s == "-edge-boundary") edge_boundary = true;
     else if(s == "-solver") set_solver(next_arg());
     else if(s == "-cm") computemap(pts);
     else if(s == "-sm") savemap(next_arg());
@@ -1803,6 +1817,9 @@ int main(int argc, char **argv) {
       }
     else if(s == "-badapple-cut") {
       badapple_cut = atoi(next_arg());
+      }
+    else if(s == "-badapple-cut-ratio") {
+      badapple_cut_ratio = atof(next_arg());
       }
     else if(s == "-badapple-min-region") {
       badapple_min_region = atoi(next_arg());
