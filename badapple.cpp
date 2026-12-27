@@ -52,6 +52,9 @@ const ld max_depth = 33;
 // regions with fewer pixels are not mapped; 0 = the same proportion as 100 pixels at the height of 360
 int badapple_min_region = 0;
 
+// save every frame as testing*.png too
+bool badapple_png = true;
+
 // windy = black
 bitmap bblack, bwhite, bout, bblack1;
 
@@ -68,9 +71,10 @@ color& ipixels_scaled(int x, int y) {
   return ipixels[(y+.5) / badapple_scale][(x+.5) / badapple_scale];
   }
 
-int side(int x, int y) {
-  return part(ipixels_scaled(x, y), 1) < 128 ? 0 : 1;
-  };
+// 0 (black) or 1 (white) for every pixel of the output
+vector2<char> side_map;
+
+int side(int x, int y) { return side_map[y][x]; }
 
 int sideno;
 int psideno;
@@ -216,6 +220,12 @@ pair<ipoint, ipoint> closest_pair(const vector<ipoint>& as, const vector<ipoint>
     }
   return res;
   }
+
+#if CAP_GPU
+bool use_gpu() { return solver == solver_type::gpu; }
+void gpu_add_region(const vector<ipoint>& pixels, int s, bool can_cut, ipoint cl1, ipoint cl2);
+bool gpu_process_regions();
+#endif
 
 bool prepare_for_mapping(const vector<ipoint> pixels) {
    sides.clear();
@@ -615,6 +625,9 @@ void split_and_process(const vector<ipoint> origpixels, int s) {
 
   if(bestval * badapple_cut_ratio >= 1) {
     bool can_cut = bestval * 20 < 1;
+    #if CAP_GPU
+    if(use_gpu()) { gpu_add_region(origpixels, s, can_cut, cl1, cl2); return; }
+    #endif
     if(process_after_split(origpixels, s, can_cut)) return;
     printf("too deep, needs to be cut\n");
     }
@@ -626,13 +639,21 @@ void process_frame() {
   next_region = 0;
   for(int y=0; y<SY; y++) for(int x=0; x<SX; x++) map_id[y][x] = 0; 
   
-  for(int y=0; y<SY; y++) for(int x=0; x<SX; x++) 
-    opixels[y][x] = ipixels_scaled(x, y);  
+  side_map.resize2(SX, SY);
+  for(int y=0; y<SY; y++) for(int x=0; x<SX; x++) {
+    auto col = ipixels_scaled(x, y);
+    opixels[y][x] = col;
+    side_map[y][x] = part(col, 1) < 128 ? 0 : 1;
+    }
   
   which_side = {2};
   
   sideno = 0;
   
+  #if CAP_GPU
+  find_regions:
+  #endif
+
   for(int y=2; y<SY-2; y++)
   for(int x=2; x<SX-2; x++)
     if(side(x, y) != which_side[map_id[y][x]]) {
@@ -658,8 +679,216 @@ void process_frame() {
       split_and_process(pixels, s);
       }
 
+  #if CAP_GPU
+  if(use_gpu()) {
+    // some of them could need more cuts
+    if(gpu_process_regions()) goto find_regions;
+    return;
+    }
+  #endif
+
   last_points = next_points;
   }
+
+#if CAP_GPU
+// --- the GPU version: all the regions of a frame are mapped together ---
+
+struct type_only { ptype type = ptype::outside; };
+ld known_y(const type_only&) { return .5; }
+
+struct gpu_region {
+  int s, sideno;
+  bool can_cut;
+  ipoint cl1, cl2;       // where to cut if necessary
+  int first_sample, samples, first_lattice, lattice;
+  };
+
+gpu::renderer *gpu_renderer;
+stencil_system gpu_system;
+vector<gpu_region> gpu_regions;
+vector2<type_only> gpu_types;
+vector2<int> gpu_ids;
+
+// we need the previous locations only for the pixels with both coordinates divisible by this
+int lattice_step;
+vector2<hyperpoint> last_lattice, next_lattice;
+
+void gpu_init() {
+  gpu_renderer = new gpu::renderer;
+  gpu_renderer->set_periods(zebra_matrices);
+  gpu_renderer->set_image(0, bblack);
+  gpu_renderer->set_image(1, bwhite);
+  gpu_types.resize2(SX, SY);
+  gpu_ids.resize2(SX, SY);
+  lattice_step = int(8 * size_factor() + .5);
+  last_lattice.resize2(SX / lattice_step + 1, SY / lattice_step + 1);
+  for(auto& row: last_lattice) for(auto& p: row) p = {0, 0, 1};
+  next_lattice = last_lattice;
+  }
+
+void gpu_add_region(const vector<ipoint>& pixels, int s, bool can_cut, ipoint cl1, ipoint cl2) {
+  if(gpu_regions.empty()) gpu_system = stencil_system();
+  ipoint lo = pixels[0], hi = pixels[0];
+  for(auto p: pixels) {
+    gpu_types[p].type = ptype::inside;
+    lo.x = min(lo.x, p.x); lo.y = min(lo.y, p.y);
+    hi.x = max(hi.x, p.x); hi.y = max(hi.y, p.y);
+    }
+  ipoint lo1 = lo - ipoint(1, 1), hi1 = hi + ipoint(1, 1);
+  auto ab = all_boundary(gpu_types, lo1, hi1);
+  auto [end1, end2] = farthest_pair(ab);
+  auto [axy, ad] = ab[end1];
+  auto [bxy, bd] = ab[end2];
+  split_boundary(gpu_types, axy, bxy, bd^2);
+
+  gpu::renderer::region reg;
+  reg.first = size(gpu_system.points);
+  add_to_system(gpu_types, gpu_ids, gpu_system, lo, hi);
+  reg.qty = size(gpu_system.points) - reg.first;
+  gpu_renderer->regions.push_back(reg);
+  
+  gpu_region r;
+  r.s = s; r.sideno = sideno; r.can_cut = can_cut; r.cl1 = cl1; r.cl2 = cl2;
+  gpu_regions.push_back(r);
+
+  for(int y=lo1.y; y<=hi1.y; y++) for(int x=lo1.x; x<=hi1.x; x++) gpu_types[y][x].type = ptype::outside;
+  }
+
+// Find how to move the image of the region so that it is similar to the previous frame. In choose_best_shift
+// the attempts are done one by one, here they are done in groups.
+transmatrix gpu_choose_shift(int points) {
+  auto eps = [&] () { return (rand() % 10000 - 4999.5) / 10000; };
+  transmatrix best = xpush(0);
+  if((badapple_flags & 1) || !points) return best;
+  double best_dist = HUGE_VAL;
+  vector<transmatrix> attempts;
+  auto evaluate = [&] {
+    auto res = gpu_renderer->evaluate(attempts, points);
+    for(int i=0; i<isize(res); i++) if(res[i] < best_dist) best_dist = res[i], best = attempts[i];
+    attempts.clear();
+    // keep it close to the center, where the computations are accurate
+    fixmatrix(best);
+    best = reperiod(best, zebra_matrices);
+    };
+
+  // every point is equivalent to one in this distance from the center (its cosh is given)
+  const ld range = 6.7;
+  for(int i=0; i<12000; i++) {
+    ld r = acosh(1 + (range - 1) * (eps() + .5));
+    attempts.push_back(mul(spin(2 * M_PI * eps()), mul(xpush(r), spin(2 * M_PI * eps()))));
+    }
+  evaluate();
+  const int groups = 20;
+  for(int g=0; g<groups; g++) {
+    ld size = exp(-g * 6. / groups);
+    for(int i=0; i<400; i++) {
+      auto T = spin(M_PI/2 * eps() * size);
+      if(i & 1) T = mul(T, mul(xpush(eps() * size), ypush(eps() * size)));
+      attempts.push_back(mul(best, T));
+      }
+    evaluate();
+    }
+  printf("average distance: %f, %d points\n", best_dist / points, points);
+  return best;
+  }
+
+// returns true if more cuts are needed
+bool gpu_process_regions() {
+  auto& R = *gpu_renderer;
+  static bool first_batch = true;
+  
+  if(first_batch) {
+    vector<color> pixels;
+    for(auto& row: opixels) pixels.insert(pixels.end(), row.begin(), row.end());
+    R.out.upload(pixels);
+    first_batch = false;
+    }
+  
+  bool more_cuts = false;
+  if(gpu_regions.size()) {
+    R.solve(gpu_system);
+    
+    // get the coordinates of the pixels in the lattice, and of a number of others to find the center
+    vector<int> ids;
+    for(int i=0; i<isize(gpu_regions); i++) {
+      auto& r = R.regions[i];
+      auto& g = gpu_regions[i];
+      g.first_sample = size(ids);
+      for(int j=0; j<1001; j++) ids.push_back(r.first + (2*j+1) * (long long) r.qty / 2002);
+      g.samples = size(ids) - g.first_sample;
+      g.first_lattice = size(ids);
+      for(int k=r.first; k<r.first+r.qty; k++) {
+        auto p = gpu_system.points[k];
+        if(p.x % lattice_step == 0 && p.y % lattice_step == 0) ids.push_back(k);
+        }
+      g.lattice = size(ids) - g.first_lattice;
+      }
+    auto xs = R.get(0, ids), ys = R.get(1, ids);
+
+    for(int i=0; i<isize(gpu_regions); i++) {
+      auto& r = R.regions[i];
+      auto& g = gpu_regions[i];
+      printf("region %d: side %d, %d points, scale %Lf, depth %Lf\n", i, g.s, r.qty, r.cscale, r.depth);
+      if(r.depth > gpu::max_depth && g.can_cut) {
+        printf("too deep, needs to be cut\n");
+        sideno = g.sideno;
+        remove_line(g.cl1, g.cl2, g.s);
+        more_cuts = true;
+        continue;
+        }
+      if(!(r.cscale > 1e-6)) { printf("failed\n"); continue; }
+      
+      vector<double> centers;
+      for(int j=g.first_sample; j<g.first_sample+g.samples; j++) centers.push_back(xs[2*j]);
+      std::nth_element(centers.begin(), centers.begin() + g.samples/2, centers.end());
+      r.xcenter = centers[g.samples/2];
+      
+      // the band coordinates of the lattice
+      struct lattice_point { ipoint p; ld x, y; };
+      vector<lattice_point> lattice;
+      for(int j=g.first_lattice; j<g.first_lattice+g.lattice; j++)
+        lattice.push_back({gpu_system.points[ids[j]], ((xs[2*j] - r.xcenter) + xs[2*j+1]) * acos(ld(-1)) / r.cscale, R.band_y(ys[2*j], ys[2*j+1])});
+      
+      // choose the best points, as in choose_best
+      auto bad_of = [&] (const lattice_point& l) {
+        ld y = 2 * ys[2*(g.first_lattice + (&l - &lattice[0]))] - 1;
+        return y*y + pow(l.x / acos(ld(-1)), 2) / 2;
+        };
+      vector<pair<ld, int>> order;
+      for(auto& l: lattice) order.emplace_back(bad_of(l), &l - &lattice[0]);
+      sort(order.begin(), order.end());
+      order.resize(lattice.empty() ? 0 : (lattice.size() + 2) / 3);
+      
+      vector<double> points;
+      for(auto o: order) {
+        auto& l = lattice[o.second];
+        auto& mem = last_lattice[l.p.y / lattice_step][l.p.x / lattice_step];
+        for(ld v: {l.x, l.y, mem[0], mem[1], mem[2]}) points.push_back(v);
+        }
+      R.points.upload(points);
+      
+      auto T = gpu_choose_shift(size(order));
+      auto places = R.draw(r, T, g.s, vector<int>(ids.begin() + g.first_lattice, ids.begin() + g.first_lattice + g.lattice));
+      
+      for(int j=0; j<g.lattice; j++) {
+        auto p = lattice[j].p;
+        next_lattice[p.y / lattice_step][p.x / lattice_step] = hyperpoint{places[3*j], places[3*j+1], places[3*j+2]};
+        }
+      }
+    gpu_regions.clear();
+    R.regions.clear();
+    }
+  
+  if(more_cuts) return true;
+  
+  vector<color> pixels(SX * (size_t) SY);
+  R.out.download(pixels);
+  for(int y=0; y<SY; y++) std::copy_n(&pixels[y * (size_t) SX], SX, &opixels[y][0]);
+  last_lattice = next_lattice;
+  first_batch = true;
+  return false;
+  }
+#endif
 
 int video_out;
 
@@ -673,16 +902,21 @@ void badapple(int fbase, int froof, const char *outfile) {
   SX = orig_sx * badapple_scale; SY = orig_sy * badapple_scale;
   ipixels.resize2(orig_sx, orig_sy);
   opixels.resize2(SX, SY);
-  last_points.resize2(SX, SY);
-  next_points.resize2(SX, SY);
   map_id.resize2(SX, SY);
   
-  resize_pt();
-  
-  bblack1 = readPng("badapple-black.png");
-
   bblack = readPng("badapple-black.png");
   bwhite = readPng("badapple-white.png");
+
+  #if CAP_GPU
+  if(use_gpu()) gpu_init();
+  else
+  #endif
+    {
+    last_points.resize2(SX, SY);
+    next_points.resize2(SX, SY);
+    resize_pt();
+    bblack1 = readPng("badapple-black.png");
+    }
 
   printf("bout initializing..\n");
   bout = emptyBitmap(SX, SY);
@@ -762,6 +996,7 @@ void badapple(int fbase, int froof, const char *outfile) {
       write(tab_out[1], &opixels[y][0], 4 * SX);
     printf("written\n");
 
+    if(!badapple_png) continue;
     printf("test export\n");
     for(int y=0; y<SY; y++)
     for(int x=0; x<SX; x++)

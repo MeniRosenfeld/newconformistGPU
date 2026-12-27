@@ -1855,6 +1855,7 @@ int main(int argc, char **argv) {
     else if(s == "-badapple-cut-ratio") {
       badapple_cut_ratio = atof(next_arg());
       }
+    else if(s == "-badapple-nopng") badapple_png = false;
     else if(s == "-badapple-min-region") {
       badapple_min_region = atoi(next_arg());
       }
