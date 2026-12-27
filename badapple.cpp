@@ -449,8 +449,18 @@ bool process_after_split(const vector<ipoint> origpixels, int s, bool can_cut) {
   use_shift = true;
   cshift = choose_best_shift(origpixels, mpixels, per);
 
+  // when drawing, we also interpolate with the points in the boundary; they have no coordinates, so take them
+  // from inside (preferably not from a diagonal neighbor)
+  for(bool diagonal: {true, false})
+    for(auto xy: pixels) if(pts[xy].type == ptype::inside) for(int d=0; d<4; d++) {
+      auto& p2 = pts[xy + dv[d] + (diagonal ? dv[(d+1)&3] : ipoint(0, 0))];
+      if(!inner(p2.type)) p2.x = pts[xy].x;
+      }
+
   printf("drawing\n");
   for(auto xy: pixels) {
+    // the pixels skipped below would show what was there in the previous frames
+    bout[xy.y][xy.x] = ipixels_scaled(xy.x, xy.y);
     if(pts[xy].type == ptype::outside) continue;
     if(pts[xy+ipoint{1,0}].type == ptype::outside) continue;
     if(pts[xy+ipoint{0,1}].type == ptype::outside) continue;
