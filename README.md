@@ -228,6 +228,9 @@ and values below 6 bend the image in visible places. This works best with images
 
 `-badapple-min-region <pixels>`: smaller regions are not mapped (default: 100 pixels at the height of 360, more in larger outputs).
 
+`-badapple-min-speck <pixels>`: smaller specks are ignored, i.e., they are covered by the region around them (default: 4 pixels at the height of 360, more in larger outputs). Compressed videos
+often have such specks close to the edges, and every one would need a cut.
+
 `-badapple-encode <options>`: the options of ffmpeg used when creating the output (default: `"-pix_fmt yuv420p -codec:v libx264"`).
 
 `-badapple-load-state <file>`, `-badapple-save-state <file>`: to render an animation in parts without a jump between them, save the state after each part, and load it before the next one.

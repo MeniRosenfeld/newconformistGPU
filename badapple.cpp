@@ -97,6 +97,45 @@ vector2<char> side_map;
 
 int side(int x, int y) { return side_map[y][x]; }
 
+// Specks (4-connected areas on the other side than what is around them) with fewer pixels than this are ignored;
+// -1 = the same proportion as 4 pixels at the height of 360.
+// Noise in the video creates many of them close to the edges, and every one is a hole which would need a cut.
+int badapple_min_speck = -1;
+
+void remove_specks() {
+  int limit = badapple_min_speck >= 0 ? badapple_min_speck : int(4 * size_factor() * size_factor() + .5);
+  if(limit < 2) return;
+  static vector2<char> visited;
+  visited.resize2(SX, SY);
+  for(auto& row: visited) std::fill(row.begin(), row.end(), 0);
+  vector<ipoint> area;
+  int qty = 0, total = 0;
+  for(int y=0; y<SY; y++) for(int x=0; x<SX; x++) {
+    // only the first pixels of areas can be here
+    if(visited[y][x] || (x && side(x-1, y) == side(x, y)) || (y && side(x, y-1) == side(x, y))) continue;
+    int s = side(x, y);
+    area = { ipoint(x, y) };
+    visited[y][x] = 1;
+    // specks at the edge of the image are left alone, as they could be larger objects entering it
+    bool small = true;
+    for(int i=0; i<int(area.size()) && small; i++) for(auto d: dv) {
+      auto p = area[i] + d;
+      if(p.x < 0 || p.y < 0 || p.x >= SX || p.y >= SY) { small = false; break; }
+      if(side(p.x, p.y) != s || visited[p.y][p.x] == 1) continue;
+      // connected to an area which is known to be large
+      if(visited[p.y][p.x] == 2) { small = false; break; }
+      visited[p.y][p.x] = 1;
+      area.push_back(p);
+      if(int(area.size()) >= limit) { small = false; break; }
+      }
+    for(auto p: area) visited[p.y][p.x] = small ? 0 : 2;
+    if(!small) continue;
+    for(auto p: area) side_map[p.y][p.x] = !s;
+    qty++; total += area.size();
+    }
+  if(qty) printf("removed %d specks, %d pixels\n", qty, total);
+  }
+
 int sideno;
 int psideno;
 
@@ -767,6 +806,7 @@ void process_frame() {
     opixels[y][x] = col;
     side_map[y][x] = part(col, 1) < 128 ? 0 : 1;
     }
+  remove_specks();
   
   which_side = {2};
   
