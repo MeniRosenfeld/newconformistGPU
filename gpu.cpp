@@ -451,8 +451,8 @@ struct renderer {
     images[id].upload(data);
     }
 
-  // compute the map; the regions should have first and qty given
-  void solve(const stencil_system& sys) {
+  // Compute the map; the regions should have first and qty given. Y and depth are computed first.
+  void solve_y(const stencil_system& sys) {
     solver.prepare(sys);
     vector<int> pos;
     pos.reserve(sys.points.size());
@@ -460,13 +460,19 @@ struct renderer {
     position.upload(pos);
     
     solver.solve(1, 1e-18);
-    solver.solve(0, 1e-18);
-    if(measure() > 30) {
-      // this is not enough for the points which are so close to the boundary
+    // this is not enough if there are points which are very close to the boundary
+    deep = measure(false) > 30;
+    if(deep) {
       solver.solve(1, 1e-27, true);
-      solver.solve(0, 1e-27, true);
-      measure();
+      measure(false);
       }
+    }
+  
+  bool deep;
+  
+  void solve_x() {
+    solver.solve(0, deep ? 1e-27 : 1e-18);
+    measure(true);
     }
 
   static ld band_y(double hi, double lo) {
@@ -475,8 +481,8 @@ struct renderer {
     return -log(tan(pi/2 * (ld(hi) + lo)));
     }
   
-  // compute cscale and depth for all regions; returns the greatest depth
-  ld measure() {
+  // compute depth for all regions, and also cscale if we know X; returns the greatest depth
+  ld measure(bool known_x) {
     const int chunk_size = 4096;
     vector<int> bounds, owner;
     for(int i=0; i<isize(regions); i++) 
@@ -496,7 +502,7 @@ struct renderer {
     ld deepest = 0;
     for(int r=0; r<isize(regions); r++) {
       // X should change as fast as Y
-      regions[r].cscale = sqrt(sx[r] / sy[r]);
+      if(known_x) regions[r].cscale = sqrt(sx[r] / sy[r]);
       regions[r].depth = closest[r] > 0 ? band_y(closest[r], 0) : HUGE_VAL;
       deepest = max(deepest, regions[r].depth);
       }

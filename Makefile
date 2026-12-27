@@ -19,7 +19,7 @@ nconf-opencl: nconf.cpp mat.cpp zebra.cpp triangle.cpp btd.cpp spiral.cpp automa
 # using the GPU, via CUDA (CUDA Toolkit; works in WSL2 too)
 CUDA_PATH ?= /usr/local/cuda
 nconf-cuda: nconf.cpp mat.cpp zebra.cpp triangle.cpp btd.cpp spiral.cpp automapper.cpp quincunx.cpp badapple.cpp solver.cpp multigrid.cpp gpu.cpp gpu_kernels.cpp graph2.h
-	g++ nconf.cpp -o nconf-cuda -DCAP_CUDA=1 -I$(CUDA_PATH)/include -L$(CUDA_PATH)/lib64 -Wl,-rpath,$(CUDA_PATH)/lib64 -lgd -lSDL -lcuda -lnvrtc -O3 -std=c++1z -Wall -Wextra
+	g++ nconf.cpp -o nconf-cuda -DCAP_CUDA=1 -I$(CUDA_PATH)/include -L$(CUDA_PATH)/lib64 -L$(CUDA_PATH)/lib64/stubs -Wl,-rpath,$(CUDA_PATH)/lib64 -lgd -lSDL -lcuda -lnvrtc -O3 -std=c++1z -Wall -Wextra
 
 elegant-cat-outside.map: nconf
 	./nconf -mim elegant-cat2.png -cbo 17 335 -cm -sm elegant-cat-outside.map

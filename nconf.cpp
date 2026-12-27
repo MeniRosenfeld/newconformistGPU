@@ -56,6 +56,7 @@
 #include <functional>
 #include <queue>
 #include <deque>
+#include <chrono>
 #include <complex>
 
 namespace nconf {

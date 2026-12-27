@@ -52,6 +52,17 @@ const ld max_depth = 33;
 // regions with fewer pixels are not mapped; 0 = the same proportion as 100 pixels at the height of 360
 int badapple_min_region = 0;
 
+// how long the parts of processing a frame take
+std::map<string, double> stage_times;
+
+// add the time since the last call to the given stage
+void stage_done(const char *what) {
+  static auto last = std::chrono::steady_clock::now();
+  auto now = std::chrono::steady_clock::now();
+  if(what) stage_times[what] += std::chrono::duration<double>(now - last).count();
+  last = now;
+  }
+
 // save every frame as testing*.png too
 bool badapple_png = true;
 
@@ -532,10 +543,17 @@ void remove_line(ipoint a, ipoint b, int s) {
     }
   }
 
-void split_and_process(const vector<ipoint> origpixels, int s) {
+void split_and_process(const vector<ipoint>& origpixels, int s) {
+
+  // the rectangle containing all the pixels
+  ipoint lo = origpixels[0], hi = lo;
+  for(auto p: origpixels) {
+    lo.x = min(lo.x, p.x); lo.y = min(lo.y, p.y);
+    hi.x = max(hi.x, p.x); hi.y = max(hi.y, p.y);
+    }
 
   tuple<ipoint, int> start_bound;
-  for(int y=1; y<SY-1; y++) for(int x=0; x<SX-1; x++) {
+  for(int y=lo.y; y<=hi.y; y++) for(int x=lo.x; x<=hi.x; x++) {
     ipoint xy(x, y);
     for(int d=0; d<4; d++)
       if(get_map(xy) == sideno && get_map(xy + dv[d]) != sideno) {
@@ -563,22 +581,29 @@ void split_and_process(const vector<ipoint> origpixels, int s) {
   
   // the index in outer for every point and direction, or -1
   static vector2<array<int, 4>> outer_index;
-  outer_index.resize2(SX, SY);
-  for(auto& row: outer_index) std::fill(row.begin(), row.end(), array<int, 4>{-1, -1, -1, -1});
+  static vector<ipoint> to_clear;
+  const array<int, 4> nothing = {-1, -1, -1, -1};
+  if(outer_index.empty()) {
+    outer_index.resize2(SX, SY);
+    for(auto& row: outer_index) std::fill(row.begin(), row.end(), nothing);
+    }
+  for(auto p: to_clear) outer_index[p] = nothing;
+  to_clear.clear();
+  for(auto& o: outer) to_clear.push_back(o.first);
   int outer_count = 0;
   for(int i=0; i<int(outer.size()); i++) {
     auto& oi = outer_index[outer[i].first];
-    if(oi == array<int, 4>{-1, -1, -1, -1}) outer_count++;
+    if(oi == nothing) outer_count++;
     if(oi[outer[i].second] == -1) oi[outer[i].second] = i;
     }
-  auto in_outer = [&] (ipoint xy) { return outer_index[xy] != array<int, 4>{-1, -1, -1, -1}; };
+  auto in_outer = [&] (ipoint xy) { return outer_index[xy] != nothing; };
   
   vector<ipoint> inner;
 
-  for(int y=1; y<SY-1; y++) for(int x=0; x<SX-1; x++) {
+  for(int y=lo.y; y<=hi.y; y++) for(int x=lo.x; x<=hi.x; x++) {
     ipoint xy(x, y);
-    for(int d=0; d<4; d++)
-      if(get_map(xy) == sideno && get_map(xy + dv[d]) != sideno && !in_outer(xy)) {
+    if(get_map(xy) == sideno) for(int d=0; d<4; d++)
+      if(get_map(xy + dv[d]) != sideno && !in_outer(xy)) {
         inner.push_back(xy);
         }
     }
@@ -701,6 +726,7 @@ struct gpu_region {
   bool can_cut;
   ipoint cl1, cl2;       // where to cut if necessary
   int first_sample, samples, first_lattice, lattice;
+  bool failed;
   };
 
 gpu::renderer *gpu_renderer;
@@ -792,10 +818,33 @@ transmatrix gpu_choose_shift(int points) {
   return best;
   }
 
+// remove these regions from the system
+void gpu_remove_failed() {
+  auto& regs = gpu_renderer->regions;
+  auto& S = gpu_system;
+  int at = 0, qty = 0;
+  for(int i=0; i<isize(regs); i++) if(!gpu_regions[i].failed) {
+    auto r = regs[i];
+    int shift = r.first - at;
+    if(shift) for(int k=at; k<at+r.qty; k++) {
+      S.points[k] = S.points[k+shift];
+      S.nei[k] = S.nei[k+shift];
+      for(auto& n: S.nei[k]) if(n >= 0) n -= shift;
+      for(int t: {0, 1}) S.diag[t][k] = S.diag[t][k+shift], S.rhs[t][k] = S.rhs[t][k+shift];
+      }
+    r.first = at; at += r.qty;
+    regs[qty] = r; gpu_regions[qty] = gpu_regions[i]; qty++;
+    }
+  regs.resize(qty); gpu_regions.resize(qty);
+  S.points.resize(at); S.nei.resize(at);
+  for(int t: {0, 1}) S.diag[t].resize(at), S.rhs[t].resize(at);
+  }
+
 // returns true if more cuts are needed
 bool gpu_process_regions() {
   auto& R = *gpu_renderer;
   static bool first_batch = true;
+  stage_done("finding regions");
   
   if(first_batch) {
     vector<color> pixels;
@@ -806,7 +855,27 @@ bool gpu_process_regions() {
   
   bool more_cuts = false;
   if(gpu_regions.size()) {
-    R.solve(gpu_system);
+    R.solve_y(gpu_system);
+    stage_done("solving");
+    
+    for(int i=0; i<isize(gpu_regions); i++) {
+      auto& r = R.regions[i];
+      auto& g = gpu_regions[i];
+      g.failed = false;
+      if(r.depth > gpu::max_depth && g.can_cut) {
+        printf("region of %d points has depth %Lf, needs to be cut\n", r.qty, r.depth);
+        sideno = g.sideno;
+        remove_line(g.cl1, g.cl2, g.s);
+        g.failed = more_cuts = true;
+        }
+      }
+    if(more_cuts) {
+      gpu_remove_failed();
+      return true;
+      }
+
+    R.solve_x();
+    stage_done("solving");
     
     // get the coordinates of the pixels in the lattice, and of a number of others to find the center
     vector<int> ids;
@@ -829,13 +898,6 @@ bool gpu_process_regions() {
       auto& r = R.regions[i];
       auto& g = gpu_regions[i];
       printf("region %d: side %d, %d points, scale %Lf, depth %Lf\n", i, g.s, r.qty, r.cscale, r.depth);
-      if(r.depth > gpu::max_depth && g.can_cut) {
-        printf("too deep, needs to be cut\n");
-        sideno = g.sideno;
-        remove_line(g.cl1, g.cl2, g.s);
-        more_cuts = true;
-        continue;
-        }
       if(!(r.cscale > 1e-6)) { printf("failed\n"); continue; }
       
       vector<double> centers;
@@ -867,19 +929,20 @@ bool gpu_process_regions() {
         }
       R.points.upload(points);
       
+      stage_done("preparing alignment");
       auto T = gpu_choose_shift(size(order));
+      stage_done("aligning");
       auto places = R.draw(r, T, g.s, vector<int>(ids.begin() + g.first_lattice, ids.begin() + g.first_lattice + g.lattice));
       
       for(int j=0; j<g.lattice; j++) {
         auto p = lattice[j].p;
         next_lattice[p.y / lattice_step][p.x / lattice_step] = hyperpoint{places[3*j], places[3*j+1], places[3*j+2]};
         }
+      stage_done("drawing");
       }
     gpu_regions.clear();
     R.regions.clear();
     }
-  
-  if(more_cuts) return true;
   
   vector<color> pixels(SX * (size_t) SY);
   R.out.download(pixels);
@@ -908,8 +971,7 @@ void badapple(int fbase, int froof, const char *outfile) {
   bwhite = readPng("badapple-white.png");
 
   #if CAP_GPU
-  if(use_gpu()) gpu_init();
-  else
+  if(!use_gpu())
   #endif
     {
     last_points.resize2(SX, SY);
@@ -975,6 +1037,11 @@ void badapple(int fbase, int froof, const char *outfile) {
 
   video_out = tab_out[1];
   
+  #if CAP_GPU
+  // this has to be after creating the other processes, GPU drivers do not support fork
+  if(use_gpu()) gpu_init();
+  #endif
+  
   for(int i=0; i<froof; i++) {
   
     // auto oipixels = ipixels;
@@ -987,6 +1054,7 @@ void badapple(int fbase, int froof, const char *outfile) {
     if(i < fbase || i >= froof) continue;
     // if(i != 571) continue;
     printf("\n\nprocessing frame %d\n", i);
+    stage_times.clear(); stage_done(nullptr);
     
     title = "Bad Apple frame " + std::to_string(i);
     
@@ -995,6 +1063,10 @@ void badapple(int fbase, int froof, const char *outfile) {
     if(!states_to_video) for(int y=0; y<SY; y++) 
       write(tab_out[1], &opixels[y][0], 4 * SX);
     printf("written\n");
+    stage_done("writing");
+    printf("times:");
+    for(auto& p: stage_times) printf(" %s %.3f", p.first.c_str(), p.second);
+    printf("\n");
 
     if(!badapple_png) continue;
     printf("test export\n");

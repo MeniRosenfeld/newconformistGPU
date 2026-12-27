@@ -200,7 +200,13 @@ projection. See [here](https://twitter.com/ZenoRogue/status/1145454607298174981)
 in Debian and Ubuntu) instead of the simple Gaussian elimination described above. This is much faster for large images, and more accurate. The BLAS library should be told to use a single
 thread, e.g., with `OPENBLAS_NUM_THREADS=1`; run several processes in parallel instead.
 
-`-solver <builtin|multigrid|cholmod>`: choose the solver. The `multigrid` solver is about as fast as `cholmod` for large images, uses less memory, and is available in every build.
+`make nconf-opencl` or `make nconf-cuda` builds a version which can use the GPU, with `-solver gpu`. All the mappings can be computed this way, and the Bad Apple maker also aligns
+and draws the frames on the GPU. The OpenCL version needs only the driver and `ocl-icd-opencl-dev`, and is not limited to NVIDIA. The CUDA version needs the CUDA Toolkit (set `CUDA_PATH` if it
+is not in `/usr/local/cuda`); it is the one to use in WSL2, where NVIDIA usually does not provide OpenCL. The GPU has to support double precision. The normal build does not need any of this.
+
+`-gpu-device <number>`: use another GPU (default: 0).
+
+`-solver <builtin|multigrid|cholmod|gpu>`: choose the solver. The `multigrid` solver is about as fast as `cholmod` for large images, uses less memory, and is available in every build.
 
 `tests/shapes.sh` and `tests/compare_maps.py` can be used to compare the results.
 
@@ -216,6 +222,8 @@ thread, e.g., with `OPENBLAS_NUM_THREADS=1`; run several processes in parallel i
 are always cut, and so are the ones with branches so long that the computations would not be precise enough. Using `-edge-boundary` is recommended with large values.
 
 `-badapple-min-region <pixels>`: smaller regions are not mapped (default: 100 pixels at the height of 360, more in larger outputs).
+
+`-badapple-nopng`: do not save every frame as `testing*.png`, just create the video.
 
 `-badapple-i <from> <to> <output.mp4>`: render the frames from `<from>` to `<to>-1`. The files `badapple-black.png` and `badapple-white.png` are the patterns, in the Poincaré disk model.
 
