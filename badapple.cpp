@@ -63,8 +63,9 @@ ld badapple_soft_ratio = 0;
 // because ld is not precise enough there
 const ld max_depth = 33;
 
-// regions with fewer pixels are not mapped; 0 = the same proportion as 100 pixels at the height of 360
-int badapple_min_region = 0;
+// Regions with fewer pixels are not mapped. In large videos, much smaller areas (compared to the image) are worth mapping,
+// so this does not depend on the resolution.
+int badapple_min_region = 100;
 
 // Every progress_interval seconds, print what is done to stderr. This is done by a separate thread, so we can also see
 // where the program is stuck, if it is. progress_end is the end of the whole video, if this is only a part of it.
@@ -374,6 +375,8 @@ vector<ipoint> choose_best(const vector<ipoint> origpixels) {
   
   // the number of points should not depend on the resolution
   int step = int(8 * size_factor() + .5);
+  // but small regions need more
+  if(isize(origpixels) < 100 * size_factor() * size_factor()) step = max(1, min(step, int(sqrt(origpixels.size() / 30.))));
 
   vector<ipoint> mpixels;
   for(auto p: origpixels) if(p.x % step == 0 && p.y % step == 0) mpixels.push_back(p);
@@ -1038,7 +1041,7 @@ void process_frame() {
 
       for(auto pi: pixels) map_id[pi.y][pi.x] = sideno;
       
-      if(pixels.size() < (badapple_min_region ? badapple_min_region : 100 * size_factor() * size_factor())) {
+      if(pixels.size() < size_t(max(badapple_min_region, 1))) {
         for(auto pi: pixels) {
           opixels[pi] = ipixels_scaled(pi.x, pi.y);
           }
@@ -1136,6 +1139,8 @@ vector2<int> gpu_ids;
 
 // we need the previous locations only for the pixels with both coordinates divisible by this
 int lattice_step;
+// large regions do not need all of them to align the image, only every coarse_lattice-th one in each direction
+const int coarse_lattice = 4;
 vector2<hyperpoint> last_lattice, next_lattice;
 
 void gpu_init() {
@@ -1145,7 +1150,7 @@ void gpu_init() {
   gpu_renderer->set_image(1, bwhite);
   gpu_types.resize2(SX, SY);
   gpu_ids.resize2(SX, SY);
-  lattice_step = int(8 * size_factor() + .5);
+  lattice_step = max(1, int(8 * size_factor() / coarse_lattice + .5));
   last_lattice.resize2(SX / lattice_step + 1, SY / lattice_step + 1);
   for(auto& row: last_lattice) for(auto& p: row) p = {0, 0, 1};
   next_lattice = last_lattice;
@@ -1185,7 +1190,8 @@ void find_parts(gpu_region& r, int first) {
     if(up[i] == i) p = parts++, lattice_points.push_back(0);
     else p = gpu_part_of[first + up[i]];
     auto xy = S.points[first+i];
-    if(xy.x % lattice_step == 0 && xy.y % lattice_step == 0) lattice_points[p]++;
+    const int step = lattice_step * coarse_lattice;
+    if(xy.x % step == 0 && xy.y % step == 0) lattice_points[p]++;
     }
 
   // parts containing almost no lattice points cannot be aligned, so remove cuts, and join the parts
@@ -1583,7 +1589,13 @@ bool gpu_process_regions() {
           queue.emplace_back(p.parts[!z], part);
           }
         vector<pair<ld, int>> order;
-        for(int j=0; j<g.lattice; j++) if(lattice_part[j] == part && lattice[j].size > 0) order.emplace_back(-lattice[j].size, j);
+        int step = lattice_step * coarse_lattice;
+        for(;; step /= 2) {
+          for(int j=0; j<g.lattice; j++) if(lattice_part[j] == part && lattice[j].size > 0 && lattice[j].p.x % step == 0 && lattice[j].p.y % step == 0)
+            order.emplace_back(-lattice[j].size, j);
+          if(order.size() >= 40 || step == lattice_step) break;
+          order.clear();
+          }
         sort(order.begin(), order.end());
         order.resize((order.size() + 2) / 3);
         // moves[part] describes what happens to the point of the axis which is the closest to the largest point
@@ -1597,7 +1609,7 @@ bool gpu_process_regions() {
           }
         vector<pair<int, int>> next_to;
         for(int i=0; i<isize(points); i++) for(auto dir: {ipoint(1, 0), ipoint(0, 1), ipoint(-1, 0), ipoint(0, -1)}) {
-          auto it = index_of.find(points[i].p + ipoint(dir.x * lattice_step, dir.y * lattice_step));
+          auto it = index_of.find(points[i].p + ipoint(dir.x * step, dir.y * step));
           if(it != index_of.end() && position[it->second] >= 0) next_to.emplace_back(i, position[it->second]);
           }
         ld dist = gpu_choose_move(points, next_to, moves[part]);
@@ -1719,7 +1731,7 @@ void transfer_state(const string& fname, bool save) {
   on_gpu = use_gpu();
   #endif
   // the last one also tells the version of this format
-  int header[3] = {SX, SY, on_gpu + 2}, expected[3] = {SX, SY, on_gpu + 2};
+  int header[3] = {SX, SY, on_gpu + 4}, expected[3] = {SX, SY, on_gpu + 4};
   if(save) fwrite(header, sizeof(header), 1, f);
   else if(fread(header, sizeof(header), 1, f) != 1 || !std::equal(header, header+3, expected))
     die("this state is for other settings, or from another version: " + fname);

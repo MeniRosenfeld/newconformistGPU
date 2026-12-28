@@ -168,13 +168,13 @@ These were not described in the original documentation, so the descriptions are 
 | `-badapple-cut-memory <factor>` | 2 | How much better the cuts similar to the ones in the previous frame are considered to be. 1 = choose the cuts in every frame separately, as in the original. |
 | `-badapple-soft-cut-ratio <ratio>` | 0 (off) | Soft cuts; see above. Needs `-solver gpu`. Works best with patterns having the symmetries of the {7,3} tiling, such as the ones created by `make-tiling.py`. |
 | `-badapple-min-speck <pixels>` | 4 * | Specks with fewer pixels are ignored: the region around covers them. 0 = keep all. |
-| `-badapple-min-region <pixels>` | 100 * | Regions with fewer pixels are left without tiles. |
+| `-badapple-min-region <pixels>` | 100 | Regions with fewer pixels are left without tiles. This does not depend on the size of the output, since smaller details are visible in larger videos. |
 | `-badapple-encode <options>` | `"-pix_fmt yuv420p -codec:v libx264"` | The options given to ffmpeg for the output. |
 | `-badapple-nopng` | off | Do not save every frame as `testing*.png`. |
 | `-badapple-progress <seconds> <end> <limit>` | off | Print the progress to stderr every `<seconds>`; `<end>` is the last frame of the whole video, if only a part of it is rendered now. With the GPU, exit with the code 3 if nothing is done for `<limit>` seconds (0 = never). |
 | `-badapple-save-state <file>`, `-badapple-load-state <file>` | | Remember where the tiles were after the last frame, and continue from there. This is what `badapple-render.sh` uses to connect the parts. |
 
-(*) at the height of 360; larger in larger outputs. The width of the cuts is proportional to the height, and the other two are areas, so they are proportional to its square. The values 3, 20 and 100 come from the
+(*) at the height of 360; larger in larger outputs. The width of the cuts is proportional to the height, and the size of specks is an area, so it is proportional to its square. The values 3, 20 and 100 come from the
 original program, where they could not be changed.
 
 ## Problems and solutions
@@ -183,6 +183,7 @@ original program, where they could not be changed.
 * **The tiles jump between frames**: use a lower `-badapple-cut-ratio`, or try soft cuts.
 * **The cuts flicker**: increase `-badapple-cut-memory`.
 * **White or black lines without tiles**: these are the cuts. Make them thinner with `-badapple-cut`.
+* **Pieces of the figures without tiles**: decrease `-badapple-min-region`.
 * **Small blocks without tiles near the edges**: cuts caused by noise in the video. Increase `-badapple-min-speck`. The number of cuts can be checked with `grep -c "removing line" render/part-*.log`.
 * **Small details disappear completely**: decrease `-badapple-min-speck`.
 * **Changing the options has no effect**: the parts finished earlier are reused; use a new directory.
