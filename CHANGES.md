@@ -79,6 +79,7 @@ In the order of commits. Many of them can be used without the later ones, so the
 | the next one | Bad Apple maker: tiles in small regions of large videos, and more points to align them |
 | the next one | Bad Apple maker: `-badapple-cut-exponent`, cutting small regions less |
 | the next one | Bad Apple maker: choosing the cuts using only the boundaries of regions; creating the equations and the coarse grids on the GPU; preparing the next frame while the GPU is busy |
+| the next one | Bad Apple maker on the GPU: not computing digits which do not affect the image; starting from the solution of the last frame if almost nothing has changed |
 
 All the options are listed in [docs/bad-apple.md](docs/bad-apple.md#all-options), where the original ones are marked, and in [docs/solvers.md](docs/solvers.md). How the solvers and the GPU code are organized is described
 [there too](docs/solvers.md#for-developers).
@@ -100,8 +101,10 @@ This is the only addition which changes the mathematics, so here is how it works
   precise enough to compare with.
 * The equations and the coarse grids created by the GPU were compared with the ones created by the CPU, and they are the same.
 * When the cuts are chosen by `regions.cpp`, the images are identical, in every pixel, to the ones made by the older version which visited all the pixels, if there are no holes. The cuts leading to holes can be a bit shorter now.
+* The solutions used by the Bad Apple maker were compared with the ones computed to about 28 digits: no visible point was off by more than 0.002 hyperbolic units. Far from the center (about 20 units and more), the tiles can still
+  be placed differently than in the older versions, since tiny movements of the center are multiplied by exp(distance) there.
 * Images drawn by the GPU were compared with a separate computation in quadruple precision.
-* The GPU code was developed with an emulated OpenCL device (PoCL). The CUDA version has also been run on a real NVIDIA GPU, in WSL2, but only for short tests so far. OpenCL has not been tested on a real GPU.
+* The GPU code was developed with an emulated OpenCL device (PoCL). The CUDA version has also been run on a real NVIDIA GPU, in WSL2, on a real video, but not yet for all of it. OpenCL has not been tested on a real GPU.
 * Soft cuts and the removal of specks have so far been tested only with synthetic animations.
 
 ## Questions for the original author

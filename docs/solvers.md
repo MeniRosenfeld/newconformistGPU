@@ -54,6 +54,9 @@ Expect about 200 bytes of GPU memory and 300 bytes of normal memory per mapped p
 * Points far away from the main path (in the hyperbolic distance) need more digits: every unit of the distance costs a factor of *e*. The added solvers compute additional digits when necessary. The CPU version draws correctly
   up to about 33 units, and the GPU version of the Bad Apple maker up to about 50. With the `builtin` solver, points farther than about 20 units are not reliable.
 
+* In the GPU version of the Bad Apple maker, the solver stops when the points no longer move: all the points which are drawn should be within a small fraction of 0.02 units from the exact solution of the equations
+  (at most 0.002 in our tests). Digits which would not change the image are not computed. Static images are still computed to the full precision.
+
 ## Testing
 
 `tests/shapes.sh <nconf binary> <output directory> [options]` maps a set of shapes, and `tests/compare_maps.py <map file> <map file>` tells how different two results are, as distances in the hyperbolic plane. For example:
@@ -70,4 +73,7 @@ tests/compare_maps.py /tmp/a/ring.maps /tmp/b/ring.maps
 * The added solvers do not support `pretty_borders` (which can be set only in the code); `builtin` is used then.
 * `multigrid.cpp` contains the conjugate gradient method, preconditioned by multigrid. The coarse grids do not connect limbs which are separated by a thin gap.
 * `gpu.cpp` runs the same method on the GPU, which also creates the coarse grids (except the last ones, which are so small that the CPU is faster); they are the same as the ones created by `multigrid.cpp`. The preconditioner works in single precision, the rest in double precision, and the final result is a sum of two doubles, since GPUs have no `long double`.
+* In the Bad Apple maker, `renderer::solve_visible` decides when to stop. The change of every point is measured every 3 iterations, as a distance in the hyperbolic plane (`measure_change`).
+* It starts from the solution of the last frame (`seed`) if this is a much better start than zero, which is the case only if almost nothing has changed. When a boundary moves even by a single pixel, the old solution is completely wrong
+  in the pixels next to it, in the hyperbolic metric. The solver gains a constant number of digits per iteration, so 2 or 3 correct digits elsewhere do not help; in our tests, such a start took slightly more iterations than zero.
 * `gpu_kernels.cpp` is the code executed on the GPU. It is compiled when the program starts, as OpenCL C or CUDA C++; a few macros at the top hide the differences.

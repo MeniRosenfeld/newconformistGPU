@@ -201,6 +201,8 @@ struct buffer {
     capacity = bytes;
     }
   
+  void swap(buffer& b) { std::swap(h, b.h); std::swap(capacity, b.capacity); }
+  
   template<class T> void upload(const T *data, size_t qty) { need(qty * sizeof(T)); if(qty) write(h, data, qty * sizeof(T)); }
   template<class T> void upload(const vector<T>& v) { upload(v.data(), v.size()); }
   template<class T> void download(T *data, size_t qty) { if(qty) read(h, data, qty * sizeof(T)); }
@@ -235,6 +237,10 @@ struct multigrid_solver {
   
   buffer diag[2], rhs[2], hi[2], lo[2], p, q, r, dx, partial, partial2;
   buffer ids, runs, boundary, root, slots, counts, failed;
+  
+  // the solution of the last frame, see keep_solution
+  int old_n = 0;
+  buffer old_ids, old_at, old[2];
   
   void set_size(int n) {
     init();
@@ -437,8 +443,16 @@ struct multigrid_solver {
     return best;
     }
   
-  // solve for the right hand side in r, up to the given relative error; the result is in dx
-  void approximate(int i, double precision) {
+  // Keep the current solution, to use it as the starting point for the next frame. After that, it is not available anymore.
+  void keep_solution() {
+    old_n = N;
+    old_ids.swap(ids); old_at.swap(levels[0].at);
+    for(int i: {0, 1}) old[i].swap(hi[i]);
+    }
+  
+  // Solve for the right hand side in r, up to the given relative error; the result is in dx. Also stop when enough(),
+  // called every few iterations, returns true.
+  void approximate(int i, double precision, const std::function<bool()>& enough = nullptr) {
     run("clear", N, dx);
     double start = total("dot_product", r, r);
     if(!(start > 0)) return;
@@ -457,6 +471,7 @@ struct multigrid_solver {
       run("cg_step", N, alpha, p, q, dx, r);
       now = total("dot_product", r, r);
       iter++;
+      if(enough && iter % 3 == 0 && enough()) break;
       }
     iterations += iter;
     }
@@ -466,12 +481,13 @@ struct multigrid_solver {
   // solve for X (i=0) or Y (i=1); the result is hi[i] + lo[i], up to the given absolute error
   // if 'improve' is set, start with the current values
   void solve(int i, double precision, bool improve = false) {
-    const double step = 1e-10;
     iterations = 0;
     if(!improve) {
       run("clear", N, hi[i]);
       run("clear", N, lo[i]);
       }
+    // more is not possible in one step, because of the precision of double
+    double step = 1e-10;
     for(int iter=0; iter<6; iter++) {
       run("exact_residual", N, levels[0].nei, diag[i], rhs[i], hi[i], lo[i], r);
       approximate(i, step);
@@ -479,7 +495,9 @@ struct multigrid_solver {
       if(!(change < 1e10)) die("GPU solver failed");
       run("add_correction", N, dx, hi[i], lo[i]);
       // the remaining error should be about change * step, but let us be careful
-      if(change * step * 100 < precision) break;
+      double error = change * step * 100;
+      if(error < precision) break;
+      step = max(1e-10, min(precision / error, 1e-2));
       }
     printf("  %s: %d iterations\n", i ? "Y" : "X", iterations);
     }
@@ -515,6 +533,8 @@ struct renderer {
   // a part of the system which is drawn separately
   struct region {
     int first, qty;
+    // which way it was in the last frame (see seed_solution), or -1 if we should not use it
+    int seed = -1;
     ld cscale = 0, xcenter = 0, depth = 0;
     // the unknowns which are too deep (not all of them), starting from the deepest one
     vector<pair<ld, int>> too_deep;
@@ -560,14 +580,107 @@ struct renderer {
     images[id].upload(data);
     }
 
+  // Solve for X (i=0) or Y (i=1), until the images do not change. If improve is set, continue; otherwise, start with the
+  // last frame, or with 0. Y has to be known before X.
+  void solve_visible(int i, bool improve = false) {
+    auto& S = solver;
+    const int N = S.N;
+    S.iterations = 0;
+    bool known = improve;
+    if(!improve) {
+      // if the last frame was too different for Y, it is also too different for X
+      known = seeded = (i || seeded) && seed(i);
+      if(!known) run("clear", N, S.hi[i]);
+      run("clear", N, S.lo[i]);
+      }
+    checked.need(N * sizeof(double));
+    
+    bool good = false;
+    for(int pass=0; pass<8 && !good; pass++) {
+      // the scale of X should be approximately known
+      if(!i && known) measure(true);
+      run("exact_residual", N, S.levels[0].nei, S.diag[i], S.rhs[i], S.hi[i], S.lo[i], S.r);
+      run("clear", N, checked);
+      // The error is about 50 times smaller after three more iterations. So, if the change was at most 0.02 units,
+      // the current error is much smaller than that.
+      S.approximate(i, 1e-12, [&] {
+        if(!i && !known) return false;
+        find_change(i);
+        return good = change(i) < .02;
+        });
+      double correction = S.largest(S.dx);
+      if(!(correction < 1e10)) die("GPU solver failed");
+      // this was already the exact solution
+      if(known && correction == 0) { good = true; break; }
+      run("add_correction", N, S.dx, S.hi[i], S.lo[i]);
+      known = true;
+      // the scale could have been completely wrong, so check this again
+      if(good && !i) measure(true), good = change(i) < .02;
+      }
+    printf("  %s: %d iterations%s\n", i ? "Y" : "X", S.iterations, good ? "" : ", but this is still not precise");
+    }
+  
+  bool seeded = false;
+  
+  // the value of dx in the last call of find_change
+  buffer checked;
+  
+  // The largest distance by which the points have moved between the last two calls of find_change. For X, this uses cscale,
+  // so it can be called again when it is corrected.
+  ld change(int i) {
+    ld res = 0;
+    for(int k=0; k<isize(changes); k++) {
+      // xscale / pi = 1 / cscale
+      ld d = i ? ld(changes[k]) : changes[k] / regions[chunk_owner[k]].cscale;
+      if(!(d < 1e300)) return HUGE_VAL;
+      res = max(res, d);
+      }
+    return res;
+    }
+  
+  vector<double> changes;    // for every chunk
+  
+  void find_change(int i) {
+    int n = size(chunk_owner);
+    result.need(n * sizeof(double));
+    auto& S = solver;
+    run("measure_change", n, chunks, i, limit(), S.hi[1], S.lo[1], S.dx, checked, result);
+    changes.resize(n);
+    result.download(changes);
+    }
+  
+  // Use the solution from the last frame; returns false if this is not worth doing. Even if the regions change only by single
+  // pixels, the errors close to these pixels are large, and removing them takes as long as starting from 0. So, this helps
+  // only when almost nothing has changed.
+  bool seed(int i) {
+    auto& S = solver;
+    bool any = false;
+    for(auto& r: regions) if(r.seed >= 0) any = true;
+    if(!any || !S.old_n) return false;
+    for(auto& r: regions)
+      run("seed_solution", r.qty, r.first, r.seed, SX, S.levels[0].at, S.old_ids, S.old_at, r.seed >= 0 ? S.old_n : 0, S.old[i], S.hi[i]);
+    // some pixels could be new
+    for(int k=0; k<2; k++) {
+      run("extend_solution", S.N, i, S.levels[0].nei, S.hi[i], S.dx);
+      S.hi[i].swap(S.dx);
+      }
+    run("finish_seed", S.N, S.hi[i]);
+    run("clear", S.N, S.lo[i]);
+    run("exact_residual", S.N, S.levels[0].nei, S.diag[i], S.rhs[i], S.hi[i], S.lo[i], S.r);
+    double from_last = S.total("dot_product", S.r, S.r), from_zero = S.total("dot_product", S.rhs[i], S.rhs[i]);
+    return from_last < 1e-4 * from_zero;
+    }
+  
   // Compute the map; the regions should have first and qty given. First call solver.prepare, and then solve_y, which also
   // computes depth.
   void solve_y() {
-    solver.solve(1, 1e-18);
+    set_chunks();
+    deep = false;
+    solve_visible(1);
     // this is not enough if there are points which are very close to the boundary
-    deep = measure(false) > 30;
-    if(deep) {
-      solver.solve(1, 1e-27, true);
+    if(measure(false) > 30) {
+      deep = true;
+      solve_visible(1, true);
       measure(false);
       }
     }
@@ -578,7 +691,7 @@ struct renderer {
   double limit() { return deep ? 1e-23 : 1e-15; }
   
   void solve_x() {
-    solver.solve(0, deep ? 1e-27 : 1e-18);
+    solve_visible(0);
     measure(true);
     }
 
@@ -588,15 +701,24 @@ struct renderer {
     return -log(tan(pi/2 * (ld(hi) + lo)));
     }
   
+  // the region of every chunk
+  vector<int> chunk_owner;
+  
+  // divide the regions into small parts, for measure and change
+  void set_chunks() {
+    const int chunk_size = 1024;
+    vector<int> bounds;
+    chunk_owner.clear();
+    for(int i=0; i<isize(regions); i++) 
+      for(int at=0; at<regions[i].qty; at+=chunk_size) bounds.push_back(regions[i].first + at), chunk_owner.push_back(i);
+    bounds.push_back(solver.N);
+    chunks.upload(bounds);
+    }
+  
   // compute depth for all regions, and also cscale if we know X; returns the greatest depth
   ld measure(bool known_x) {
-    const int chunk_size = 4096;
-    vector<int> bounds, owner;
-    for(int i=0; i<isize(regions); i++) 
-      for(int at=0; at<regions[i].qty; at+=chunk_size) bounds.push_back(regions[i].first + at), owner.push_back(i);
-    bounds.push_back(solver.N);
+    auto& owner = chunk_owner;
     int n = size(owner);
-    chunks.upload(bounds);
     result.need(4 * n * sizeof(double));
     auto& S = solver;
     run("measure_map", n, chunks, S.levels[0].nei, S.hi[0], S.lo[0], S.hi[1], S.lo[1], result);

@@ -427,6 +427,63 @@ KERNEL measure_map(int n, GLOBAL const int *chunk, GLOBAL const int *nei,
   res[4*k] = sx; res[4*k+1] = sy; res[4*k+2] = closest; res[4*k+3] = where;
   }
 
+// How much the solution has changed since the last check, as distances in the hyperbolic plane: for the points chunk[k] ..
+// chunk[k+1]-1, the largest one. The current solution is hi+lo+dx, and it was hi+lo+checked. The points closer than limit to
+// the boundary are not drawn, so they do not matter. For X, the result has to be multiplied by xscale / pi.
+KERNEL measure_change(int n, GLOBAL const int *chunk, int is_y, double limit, GLOBAL const double *yhi, GLOBAL const double *ylo,
+  GLOBAL const double *dx, GLOBAL double *checked, GLOBAL double *res) {
+  START
+  double largest = 0;
+  for(int i=chunk[k]; i<chunk[k+1]; i++) {
+    double change = fabs(dx[i] - checked[i]);
+    checked[i] = dx[i];
+    dd y = make_dd(yhi[i], ylo[i]);
+    if(is_y) y = dd_add(y, make_dd(dx[i], 0));
+    double z = fabs(boundary_distance(y.hi, y.lo, y.hi > .5));
+    if(z < limit) {
+      if(!is_y || change < limit) continue;
+      z = limit;
+      }
+    double d = change / z;
+    // not a number
+    if(!(d < 1e300)) d = 1e300;
+    if(d > largest) largest = d;
+    }
+  res[k] = largest;
+  }
+
+// Start from the solution of the last frame. mode: 0 = the same, 1 = with the ends exchanged. There are no old numbers in the
+// pixels which were not in any region, so we have to check whether they are right.
+KERNEL seed_solution(int n, int first, int mode, int sx, GLOBAL const uint *at, GLOBAL const int *old_ids, GLOBAL const uint *old_at, int old_n,
+  GLOBAL const double *old, GLOBAL double *hi) {
+  START
+  int id = first + k, i = old_ids[(size_t) (at[id] >> 16) * sx + (at[id] & 65535)];
+  if(i < 0 || i >= old_n || old_at[i] != at[id]) hi[id] = -1;
+  else hi[id] = mode ? 1 - old[i] : old[i];
+  }
+
+// for the pixels which are still not known (negative): the average of the neighbors which are known
+KERNEL extend_solution(int n, int is_y, GLOBAL const int *nei, GLOBAL const double *from, GLOBAL double *to) {
+  START
+  to[k] = from[k];
+  if(from[k] >= 0) return;
+  double total = 0;
+  int qty = 0;
+  for(int d=0; d<4; d++) {
+    int i = nei[4*(size_t)k+d];
+    double v = -1;
+    if(i >= 0) v = from[i];
+    else if(is_y) v = i == AT_BOTTOM ? 1 : i == AT_TOP ? 0 : .5;
+    if(v >= 0) total += v, qty++;
+    }
+  if(qty) to[k] = total / qty;
+  }
+
+KERNEL finish_seed(int n, GLOBAL double *hi) {
+  START
+  if(hi[k] < 0) hi[k] = 0;
+  }
+
 // --- hyperbolic geometry; see mat.cpp and gpu.cpp ---
 
 typedef struct { double m[9]; } mat;

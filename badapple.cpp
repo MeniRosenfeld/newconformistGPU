@@ -589,6 +589,7 @@ void process_frame() {
 struct gpu_region {
   int s;
   int ends[2];                // the ends of the band, as indices in outer
+  ipoint corners[2];          // and the pixels outside of them
   vector<soft_cut> cuts;
   int first_sample, samples, first_lattice, lattice;
   int parts;
@@ -650,6 +651,7 @@ void find_symmetries() {
 
 gpu::renderer *gpu_renderer;
 vector<gpu_region> gpu_regions;
+vector<gpu_region> last_regions;  // in the last frame
 // which part of its region every point belongs to; empty if there are no soft cuts
 vector<int> gpu_part_of;
 
@@ -767,7 +769,7 @@ void gpu_find_ends(gpu_region& r, region_finder& finder, const found_region& R, 
     }
   sort(ab.begin(), ab.end());
   auto [end1, end2] = farthest_pair(ab);
-  ipoint corners[2];
+  auto& corners = r.corners;
   int z = 0;
   for(int e: {end1, end2}) {
     auto [p, d] = ab[e];
@@ -807,6 +809,15 @@ void gpu_prepare_regions(region_finder& finder) {
     gpu_regions.push_back(std::move(r));
     gpu::renderer::region reg;
     reg.first = N; reg.qty = f.size;
+    // The solution should be similar to the one in the last frame if the ends are in the same places. There is no need to be
+    // careful: if we are wrong, this just takes a bit longer.
+    long long best = 1ll << 60;
+    auto& c = gpu_regions.back().corners;
+    for(auto& l: last_regions) if(l.s == f.s) for(int z: {0, 1}) {
+      auto d = max(sqdist(c[0], l.corners[z]), sqdist(c[1], l.corners[!z]));
+      if(d < best) best = d, reg.seed = z;
+      }
+    if(best > sqdist(c[0], c[1]) / 16) reg.seed = -1;
     R.regions.push_back(reg);
     N += f.size;
     }
@@ -1184,6 +1195,7 @@ void gpu_process_frame() {
       }
     }
   
+  if(finder.regions.size()) R.solver.keep_solution(), last_regions = std::move(gpu_regions);
   last_lattice = next_lattice;
   last_cuts = std::move(next_cuts);
   next_cuts.clear();
