@@ -16,6 +16,7 @@
 #include <atomic>
 #include <chrono>
 #include <csignal>
+#include <future>
 #include <mutex>
 #include <thread>
 

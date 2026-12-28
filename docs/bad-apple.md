@@ -92,8 +92,8 @@ FROM=1800 TO=1920 ./badapple-render.sh ./nconf-cuda input.mkv render \
 
 Here `pad` adds the side bars back. The log contains the time taken by each stage, in seconds, for every frame: `grep ^times render/part-1800-1920.log`
 
-Frames differ a lot, so the time per frame should be estimated using a few places in the video. Not everything can be done on the GPU ("finding regions" and "building grids" use only the CPU), so the GPU is idle for a part of the
-time. In WSL2, `nvidia-smi` shows how much it is used; the list of processes in the Windows Task Manager may not show it.
+Frames differ a lot, so the time per frame should be estimated using a few places in the video. While the GPU is working, the CPU prepares the next frame and writes the previous one; the time this takes is in the lines `in the background`,
+and it matters only if the first line shows a long time in "waiting for the frame" or "writing". In WSL2, `nvidia-smi` shows how much the GPU is used; the list of processes in the Windows Task Manager may not show it.
 
 ### 4. The whole video
 

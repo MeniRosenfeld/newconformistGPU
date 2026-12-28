@@ -1616,6 +1616,7 @@ void export_cheetah(int cnt, const string& fname) {
 }
 
 #include "automapper.cpp"
+#include "regions.cpp"
 #include "badapple.cpp"
 
 int main(int argc, char **argv) {

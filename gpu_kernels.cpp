@@ -8,6 +8,7 @@ R"KERNELS(
 #define FN __device__ static inline
 #define GLOBAL
 #define START int k = blockIdx.x * blockDim.x + threadIdx.x; if(k >= n) return;
+#define INCREASE(p) atomicAdd(p, 1)
 typedef unsigned int uint;
 #else
 #pragma OPENCL EXTENSION cl_khr_fp64 : enable
@@ -15,6 +16,7 @@ typedef unsigned int uint;
 #define FN static inline
 #define GLOBAL __global
 #define START int k = get_global_id(0); if(k >= n) return;
+#define INCREASE(p) atomic_inc(p)
 #endif
 
 // --- numbers represented as a sum of two doubles ---
@@ -43,6 +45,207 @@ FN dd dd_mul(dd a, double b) {
 FN dd make_dd(double hi, double lo) { dd r; r.hi = hi; r.lo = lo; return r; }
 
 FN dd dd_sub(dd a, dd b) { return dd_add(a, make_dd(-b.hi, -b.lo)); }
+
+// --- setting up the equations; see add_to_system in solver.cpp ---
+// The locations of the unknowns are given as y * 65536 + x.
+
+// runs: the first pixel (as y * sx + x), the number of pixels, and the number of the first one
+KERNEL number_pixels(int n, GLOBAL const int *runs, int sx, GLOBAL int *ids, GLOBAL uint *at) {
+  START
+  int pixel = runs[3*k], qty = runs[3*k+1], id = runs[3*k+2];
+  uint start = (uint) (pixel / sx) * 65536 + pixel % sx;
+  for(int i=0; i<qty; i++) ids[pixel+i] = id+i, at[id+i] = start+i;
+  }
+
+// this is wrong at the boundaries of regions, but the next kernel corrects it
+KERNEL find_neighbors(int n, int sx, GLOBAL const uint *at, GLOBAL const int *ids, GLOBAL int *nei) {
+  START
+  size_t pixel = (size_t) (at[k] >> 16) * sx + (at[k] & 65535), i = 4 * (size_t) k;
+  nei[i] = ids[pixel+1]; nei[i+1] = ids[pixel-sx]; nei[i+2] = ids[pixel-1]; nei[i+3] = ids[pixel+sx];
+  }
+
+#define AT_BOTTOM -2
+#define AT_TOP -3
+#define AT_LEFT_END -4
+#define AT_RIGHT_END -5
+
+// boundary: the pixel, and the direction + 4 * type, where the type is one of the values above without the sign
+KERNEL set_boundary(int n, GLOBAL const int *boundary, GLOBAL const int *ids, GLOBAL int *nei) {
+  START
+  int b = boundary[2*k+1];
+  nei[4 * (size_t) ids[boundary[2*k]] + (b & 3)] = -(b >> 2);
+  }
+
+// bw is the weight of the boundary; extra is what remains in diag after subtracting the number of neighbors
+KERNEL make_equations(int n, float bw, GLOBAL const int *nei, GLOBAL float *xdiag, GLOBAL float *ydiag, 
+  GLOBAL double *xrhs, GLOBAL double *yrhs, GLOBAL float *xextra, GLOBAL float *yextra) {
+  START
+  float dx = 0, dy = 0, bx = 0, by = 0;
+  for(int d=0; d<4; d++) {
+    int t = nei[4*(size_t)k+d];
+    if(t >= 0) continue;
+    if(t == AT_LEFT_END || t == AT_RIGHT_END) dx += 1, by += bw * .5f;
+    if(t == AT_RIGHT_END) bx += 1;
+    if(t == AT_BOTTOM) by += bw;
+    dy += bw;
+    }
+  int qty = 0;
+  for(int d=0; d<4; d++) if(nei[4*(size_t)k+d] >= 0) qty++;
+  xextra[k] = dx; yextra[k] = dy;
+  xdiag[k] = qty + dx; ydiag[k] = qty + dy;
+  xrhs[k] = bx; yrhs[k] = by;
+  }
+
+// if the equations were prepared by the CPU
+KERNEL finest_extra(int n, GLOBAL const int *nei, GLOBAL const float *diag, GLOBAL float *extra) {
+  START
+  int qty = 0;
+  for(int d=0; d<4; d++) if(nei[4*(size_t)k+d] >= 0) qty++;
+  extra[k] = diag[k] - qty;
+  }
+
+// --- creating coarser grids; see mg_hierarchy::coarsen in multigrid.cpp ---
+// The results are the same as there.
+
+#define SAME_BLOCK(a, b) (!((((a) ^ (b)) >> 1) & 0x7FFF7FFF))
+#define MAX_IN_BLOCK 32
+
+// The first point in the same component of the same 2x2 block; or some other one which goes before this one, in the very
+// unlikely case that there are too many of them.
+KERNEL coarse_roots(int n, int W, int finest, GLOBAL const uint *at, GLOBAL const int *nei, GLOBAL int *root) {
+  START
+  int found[MAX_IN_BLOCK], qty = 1, best = k;
+  uint where = at[k];
+  found[0] = k;
+  for(int i=0; i<qty; i++) {
+    GLOBAL const int *ni = nei + (size_t) found[i] * W;
+    for(int j=0; j<W; j++) {
+      int k2 = ni[j];
+      if(k2 < 0) { if(finest) continue; else break; }
+      if(!SAME_BLOCK(at[k2], where)) continue;
+      int known = 0;
+      for(int u=0; u<qty; u++) if(found[u] == k2) known = 1;
+      if(known || qty == MAX_IN_BLOCK) continue;
+      found[qty++] = k2;
+      if(k2 < best) best = k2;
+      }
+    }
+  root[k] = best;
+  }
+
+// To number something consecutively, count it in groups of this size, then the CPU adds up the results.
+#define GROUP 256
+#define GROUP_LOOP(i, N) for(int i=k*GROUP; i<(k+1)*GROUP && i<N; i++)
+
+KERNEL count_roots(int n, int N, GLOBAL const int *root, GLOBAL int *counts) {
+  START
+  int res = 0;
+  GROUP_LOOP(i, N) if(root[i] == i) res++;
+  counts[k] = res;
+  }
+
+KERNEL number_roots(int n, int N, GLOBAL const int *root, GLOBAL const int *starts, GLOBAL const uint *at, 
+  GLOBAL int *parent, GLOBAL uint *coarse_at) {
+  START
+  int c = starts[k];
+  GROUP_LOOP(i, N) if(root[i] == i) {
+    parent[i] = c;
+    coarse_at[c++] = (at[i] >> 1) & 0x7FFF7FFF;
+    }
+  }
+
+KERNEL set_parents(int n, GLOBAL const int *root, GLOBAL int *parent) {
+  START
+  int r = root[k];
+  if(r == k) return;
+  while(root[r] != r) r = root[r];
+  parent[k] = parent[r];
+  }
+
+KERNEL clear_ints(int n, GLOBAL int *x) {
+  START
+  x[k] = 0;
+  }
+
+KERNEL count_children(int n, GLOBAL const int *parent, GLOBAL int *counts) {
+  START
+  INCREASE(counts + parent[k]);
+  }
+
+KERNEL sum_groups(int n, int N, GLOBAL const int *x, GLOBAL int *counts) {
+  START
+  int res = 0;
+  GROUP_LOOP(i, N) res += x[i];
+  counts[k] = res;
+  }
+
+KERNEL start_children(int n, int N, GLOBAL const int *counts, GLOBAL const int *starts, GLOBAL int *child_start) {
+  START
+  int at = starts[k];
+  if(k == 0) child_start[0] = 0;
+  GROUP_LOOP(i, N) at += counts[i], child_start[i+1] = at;
+  }
+
+// used should be cleared before; the order is random, so it has to be corrected
+KERNEL list_children(int n, GLOBAL const int *parent, GLOBAL const int *child_start, GLOBAL int *used, GLOBAL int *child) {
+  START
+  int p = parent[k];
+  child[child_start[p] + INCREASE(used + p)] = k;
+  }
+
+KERNEL sort_children(int n, GLOBAL const int *child_start, GLOBAL int *child) {
+  START
+  int from = child_start[k], to = child_start[k+1];
+  for(int i=from+1; i<to; i++) {
+    int c = child[i], j = i;
+    while(j > from && child[j-1] > c) child[j] = child[j-1], j--;
+    child[j] = c;
+    }
+  }
+
+// W and CW are the numbers of neighbors in the finer and in the coarser grid; failed is set to 1 if CW is not enough
+KERNEL connect_coarse(int n, int W, int finest, GLOBAL const int *nei, GLOBAL const float *weight, GLOBAL const int *parent,
+  GLOBAL const int *child_start, GLOBAL const int *child, int CW, GLOBAL int *cnei, GLOBAL float *cweight, GLOBAL int *failed) {
+  START
+  GLOBAL int *cn = cnei + (size_t) k * CW;
+  GLOBAL float *cw = cweight + (size_t) k * CW;
+  int qty = 0;
+  for(int i=child_start[k]; i<child_start[k+1]; i++) {
+    size_t at = (size_t) child[i] * W;
+    for(int j=0; j<W; j++) {
+      int k2 = nei[at+j];
+      if(k2 < 0) { if(finest) continue; else break; }
+      int c = parent[k2], u = 0;
+      if(c == k) continue;
+      while(u < qty && cn[u] != c) u++;
+      if(u == CW) { failed[0] = 1; return; }
+      if(u == qty) cn[u] = c, cw[u] = 0, qty++;
+      cw[u] += finest ? .5f : weight[at+j] / 2;
+      }
+    }
+  for(; qty<CW; qty++) cn[qty] = -1, cw[qty] = 0;
+  }
+
+KERNEL coarse_extra(int n, GLOBAL const int *child_start, GLOBAL const int *child, 
+  GLOBAL const float *xfine, GLOBAL const float *yfine, GLOBAL float *xcoarse, GLOBAL float *ycoarse) {
+  START
+  float x = 0, y = 0;
+  for(int i=child_start[k]; i<child_start[k+1]; i++) x += xfine[child[i]], y += yfine[child[i]];
+  xcoarse[k] = x / (1 + .11f * x);
+  ycoarse[k] = y / 2;
+  }
+
+KERNEL inverse_diagonal(int n, int W, int finest, GLOBAL const int *nei, GLOBAL const float *weight, 
+  GLOBAL const float *extra, GLOBAL float *inv) {
+  START
+  float d = extra[k];
+  size_t at = (size_t) k * W;
+  for(int j=0; j<W; j++) {
+    if(nei[at+j] < 0) { if(finest) continue; else break; }
+    d += finest ? 1 : weight[at+j];
+    }
+  inv[k] = d > 0 ? 1/d : 0;
+  }
 
 // --- multigrid; see multigrid.cpp ---
 // weight is ignored in the finest grid, where W = 4 and any of the neighbors may be missing
@@ -452,7 +655,7 @@ KERNEL place_points(int n, GLOBAL const int *index, GLOBAL const int *parts, int
   }
 
 // Draw the points first .. first+n-1, using 4x4 samples for each. The samples are close to each other, so we need the higher precision only once.
-KERNEL draw_map(int n, int first, GLOBAL const int *nei, GLOBAL const int *position, GLOBAL const int *part_of,
+KERNEL draw_map(int n, int first, GLOBAL const int *nei, GLOBAL const uint *at, int sx, GLOBAL const int *part_of,
   GLOBAL const int *seam_first, GLOBAL const double *seams, 
   GLOBAL const double *xhi, GLOBAL const double *xlo, GLOBAL const double *yhi, GLOBAL const double *ylo,
   double xcenter, double xscale, int xmin, int xcount, GLOBAL const double *xmats,
@@ -534,8 +737,8 @@ KERNEL draw_map(int n, int first, GLOBAL const int *nei, GLOBAL const int *posit
     float ax = px - ix, ay = py - iy;
     if(ax > 1) ax = 1;
     if(ay > 1) ay = 1;
-    size_t at = (size_t) iy * width + ix;
-    uint c00 = image[at], c10 = image[at+1], c01 = image[at+width], c11 = image[at+width+1];
+    GLOBAL const uint *im = image + (size_t) iy * width + ix;
+    uint c00 = im[0], c10 = im[1], c01 = im[width], c11 = im[width+1];
     for(int p=0; p<4; p++) {
       int sh = 8*p;
       float top = ((c00 >> sh) & 255) * (1-ax) + ((c10 >> sh) & 255) * ax;
@@ -546,6 +749,6 @@ KERNEL draw_map(int n, int first, GLOBAL const int *nei, GLOBAL const int *posit
   
   uint res = 0;
   for(int p=0; p<4; p++) res |= ((uint) (total[p] / 16 + .5f)) << (8*p);
-  out[position[id]] = res;
+  out[(size_t) (at[id] >> 16) * sx + (at[id] & 65535)] = res;
   }
 )KERNELS"

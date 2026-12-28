@@ -224,86 +224,191 @@ template<class... T> void run(const char *name, int n, const T&... args) {
 
 struct multigrid_solver {
 
-  struct level { buffer nei, weight, extra[2], inv[2], parent, child_start, child, x[2], b, d, r; int current; };
+  // see mg_level
+  struct level { int n, width; buffer at, nei, weight, extra[2], inv[2], parent, child_start, child, x[2], b, d, r; int current; };
 
-  mg_hierarchy mg;
   std::deque<level> levels;
   int N;
-  // from this level on, everything is so small that the CPU is faster
+  // from this level on, everything is so small that the CPU is faster; it is the first one in mg
   int host_level;
+  mg_hierarchy mg;
   
   buffer diag[2], rhs[2], hi[2], lo[2], p, q, r, dx, partial, partial2;
+  buffer ids, runs, boundary, root, slots, counts, failed;
   
-  void prepare(const stencil_system& sys) {
+  void set_size(int n) {
     init();
-    N = size(sys.nei);
-    mg.build(sys);
-    host_level = 1;
-    while(host_level < isize(mg.levels) - 1 && mg.levels[host_level].n > 2000) host_level++;
-    if(host_level >= isize(mg.levels)) host_level = isize(mg.levels) - 1;
-    
-    while(isize(levels) <= host_level) levels.emplace_back();
-    for(int l=0; l<=host_level; l++) {
-      auto& L = mg.levels[l];
-      auto& G = levels[l];
-      if(l) G.child_start.upload(L.child_start), G.child.upload(L.child);
-      size_t bytes = L.n * sizeof(float);
-      G.b.need(bytes); G.x[0].need(bytes);
-      if(l == host_level && l) break;
-      G.nei.upload(L.nei); G.weight.upload(L.weight);
-      G.parent.upload(L.parent);
-      for(int i: {0, 1}) G.extra[i].upload(L.extra[i]), G.inv[i].upload(L.inv[i]);
-      G.x[1].need(bytes); G.d.need(bytes); G.r.need(bytes);
-      }
-    
-    vector<float> fdiag(N);
-    vector<double> drhs(N);
+    N = n;
+    if(levels.empty()) levels.emplace_back();
+    auto& L = levels[0];
+    L.n = N; L.width = 4;
+    L.weight.need(0);
+    L.at.need(N * sizeof(int));
+    L.nei.need(4 * N * sizeof(int));
     for(int i: {0, 1}) {
-      parallel_for(N, [&] (int from, int to) { for(int k=from; k<to; k++) fdiag[k] = sys.diag[i][k], drhs[k] = sys.rhs[i][k]; });
-      diag[i].upload(fdiag); rhs[i].upload(drhs);
+      L.extra[i].need(N * sizeof(float)); diag[i].need(N * sizeof(float)); rhs[i].need(N * sizeof(double));
       hi[i].need(N * sizeof(double)); lo[i].need(N * sizeof(double));
       }
     for(auto b: {&p, &q, &r, &dx}) b->need(N * sizeof(double));
     }
   
+  // use the given equations
+  void prepare(const stencil_system& sys) {
+    set_size(size(sys.nei));
+    auto& L = levels[0];
+    vector<unsigned> at(N);
+    vector<float> fdiag(N);
+    vector<double> drhs(N);
+    for(int k=0; k<N; k++) at[k] = unsigned(sys.points[k].y) * 65536 + sys.points[k].x;
+    L.at.upload(at);
+    L.nei.upload((const int*) sys.nei.data(), 4 * (size_t) N);
+    for(int i: {0, 1}) {
+      parallel_for(N, [&] (int from, int to) { for(int k=from; k<to; k++) fdiag[k] = sys.diag[i][k], drhs[k] = sys.rhs[i][k]; });
+      diag[i].upload(fdiag); rhs[i].upload(drhs);
+      run("finest_extra", N, L.nei, diag[i], L.extra[i]);
+      }
+    build_grids();
+    }
+  
+  // The equations for regions of an image, given as runs of pixels and their boundaries; see number_pixels and set_boundary
+  // in gpu_kernels.cpp. The regions cannot have any holes.
+  void prepare(int n, const vector<int>& run_data, const vector<int>& boundary_data) {
+    set_size(n);
+    auto& L = levels[0];
+    ids.need(SX * (size_t) SY * sizeof(int));
+    runs.upload(run_data); boundary.upload(boundary_data);
+    run("number_pixels", size(run_data) / 3, runs, SX, ids, L.at);
+    run("find_neighbors", N, SX, L.at, ids, L.nei);
+    run("set_boundary", size(boundary_data) / 2, boundary, ids, L.nei);
+    run("make_equations", N, float(edge_boundary ? 2 : 1), L.nei, diag[0], diag[1], rhs[0], rhs[1], L.extra[0], L.extra[1]);
+    build_grids();
+    }
+  
+  // given the numbers of something in every group, compute the numbers of the first ones; returns the total
+  int number_groups(int groups) {
+    vector<int> v(groups);
+    counts.download(v);
+    int total = 0;
+    for(int& i: v) { int qty = i; i = total; total += qty; }
+    counts.upload(v);
+    return total;
+    }
+  
+  void build_grids() {
+    inverse(0);
+    for(host_level = 0; host_level == 0 || (levels[host_level].n > 2000 && host_level < 16); host_level++) {
+      if(isize(levels) <= host_level + 1) levels.emplace_back();
+      coarsen(host_level);
+      }
+    for(int l=0; l<=host_level; l++) {
+      auto& G = levels[l];
+      for(auto b: {&G.x[0], &G.x[1], &G.b, &G.d, &G.r}) b->need(G.n * sizeof(float));
+      }
+    
+    // the rest is computed by the CPU
+    auto& G = levels[host_level];
+    mg.levels.clear();
+    mg.levels.emplace_back();
+    auto& L = mg.levels[0];
+    L.n = G.n; L.width = G.width;
+    L.nei.resize(L.n * (size_t) L.width); G.nei.download(L.nei);
+    L.weight.resize(L.nei.size()); G.weight.download(L.weight);
+    vector<unsigned> at(L.n);
+    G.at.download(at);
+    for(auto a: at) L.at.emplace_back(a & 65535, a >> 16);
+    for(int i: {0, 1}) {
+      L.extra[i].resize(L.n); G.extra[i].download(L.extra[i]);
+      L.inv[i].resize(L.n); G.inv[i].download(L.inv[i]);
+      }
+    while(mg.coarsen()) ;
+    }
+  
+  void inverse(int l) {
+    auto& L = levels[l];
+    for(int i: {0, 1}) {
+      L.inv[i].need(L.n * sizeof(float));
+      run("inverse_diagonal", L.n, L.width, int(l == 0), L.nei, L.weight, L.extra[i], L.inv[i]);
+      }
+    }
+  
+  // the same as mg_hierarchy::coarsen
+  void coarsen(int l) {
+    auto &L = levels[l], &C = levels[l+1];
+    int finest = l == 0;
+    const int group = 256;
+    
+    int groups = (L.n + group - 1) / group;
+    root.need(L.n * sizeof(int));
+    run("coarse_roots", L.n, L.width, finest, L.at, L.nei, root);
+    counts.need(groups * sizeof(int));
+    run("count_roots", groups, L.n, root, counts);
+    C.n = number_groups(groups);
+    L.parent.need(L.n * sizeof(int)); C.at.need(C.n * sizeof(int));
+    run("number_roots", groups, L.n, root, counts, L.at, L.parent, C.at);
+    run("set_parents", L.n, root, L.parent);
+    
+    groups = (C.n + group - 1) / group;
+    slots.need(C.n * sizeof(int));
+    C.child_start.need((C.n + 1) * sizeof(int)); C.child.need(L.n * sizeof(int));
+    run("clear_ints", C.n, slots);
+    run("count_children", L.n, L.parent, slots);
+    run("sum_groups", groups, C.n, slots, counts);
+    number_groups(groups);
+    run("start_children", groups, C.n, slots, counts, C.child_start);
+    run("clear_ints", C.n, slots);
+    run("list_children", L.n, L.parent, C.child_start, slots, C.child);
+    run("sort_children", C.n, C.child_start, C.child);
+    
+    vector<int> flag = {1};
+    for(C.width = 8; flag[0]; C.width *= 2) {
+      C.nei.need(C.n * (size_t) C.width * sizeof(int)); C.weight.need(C.n * (size_t) C.width * sizeof(float));
+      flag[0] = 0; failed.upload(flag);
+      run("connect_coarse", C.n, L.width, finest, L.nei, L.weight, L.parent, C.child_start, C.child, C.width, C.nei, C.weight, failed);
+      failed.download(flag);
+      if(!flag[0]) break;
+      }
+    
+    for(int i: {0, 1}) C.extra[i].need(C.n * sizeof(float));
+    run("coarse_extra", C.n, C.child_start, C.child, L.extra[0], L.extra[1], C.extra[0], C.extra[1]);
+    inverse(l+1);
+    }
+  
   void smooth(int l, int i, bool zero) {
     const float hi = 2, lo = hi / mg_ratio, mid = (hi + lo) / 2, sigma = (hi + lo) / (hi - lo);
     float rho = 1 / sigma;
-    auto& L = mg.levels[l];
     auto& G = levels[l];
     for(int m=0; m<mg_smoothing; m++) {
       float da = 0, ra = 1 / mid;
       if(m) { float rho1 = 1 / (2 * sigma - rho); da = rho * rho1; ra = 4 * rho1 / (hi - lo); rho = rho1; }
       if(zero && !m) {
         G.current = 0;
-        run("smooth_first", L.n, G.inv[i], G.b, G.d, G.x[0], ra);
+        run("smooth_first", G.n, G.inv[i], G.b, G.d, G.x[0], ra);
         }
       else {
-        run("smooth", L.n, L.width, int(l == 0), G.nei, G.weight, G.extra[i], G.inv[i], G.x[G.current], G.b, G.d, G.x[!G.current], da, ra);
+        run("smooth", G.n, G.width, int(l == 0), G.nei, G.weight, G.extra[i], G.inv[i], G.x[G.current], G.b, G.d, G.x[!G.current], da, ra);
         G.current = !G.current;
         }
       }
     }
   
   void cycle(int l, int i) {
-    auto& L = mg.levels[l];
     auto& G = levels[l];
     if(l == host_level) {
       if(isize(mg.temp) < isize(mg.levels)) mg.temp.resize(mg.levels.size());
-      auto& w = mg.temp[l];
-      w.b.resize(L.n);
+      auto& w = mg.temp[0];
+      w.b.resize(G.n);
       G.b.download(w.b);
-      mg.cycle(l, i);
+      mg.cycle(0, i);
       G.x[0].upload(w.x);
       G.current = 0;
       return;
       }
     smooth(l, i, true);
-    run("residual", L.n, L.width, int(l == 0), G.nei, G.weight, G.extra[i], G.x[G.current], G.b, G.r);
+    run("residual", G.n, G.width, int(l == 0), G.nei, G.weight, G.extra[i], G.x[G.current], G.b, G.r);
     auto& C = levels[l+1];
-    run("restrict_to", mg.levels[l+1].n, C.child_start, C.child, G.r, C.b);
+    run("restrict_to", C.n, C.child_start, C.child, G.r, C.b);
     cycle(l+1, i);
-    run("prolong_from", L.n, G.parent, C.x[C.current], G.x[G.current]);
+    run("prolong_from", G.n, G.parent, C.x[C.current], G.x[G.current]);
     smooth(l, i, false);
     }
   
@@ -418,7 +523,7 @@ struct renderer {
   multigrid_solver solver;
   vector<region> regions;
   
-  buffer steps, periods, position, out, images[2], chunks, index, result, candidates, points, xmats;
+  buffer steps, periods, out, images[2], chunks, index, result, candidates, points, xmats;
   buffer part_of, index_parts, seam_first, seams;
   int width[2], height[2], nperiods;
   vector<transmatrix> period_matrices;
@@ -455,16 +560,8 @@ struct renderer {
     images[id].upload(data);
     }
 
-  // Compute the map; the regions should have first and qty given. First call prepare, and then solve_y, which also
+  // Compute the map; the regions should have first and qty given. First call solver.prepare, and then solve_y, which also
   // computes depth.
-  void prepare(const stencil_system& sys) {
-    solver.prepare(sys);
-    vector<int> pos;
-    pos.reserve(sys.points.size());
-    for(auto p: sys.points) pos.push_back(p.y * SX + p.x);
-    position.upload(pos);
-    }
-  
   void solve_y() {
     solver.solve(1, 1e-18);
     // this is not enough if there are points which are very close to the boundary
@@ -598,7 +695,7 @@ struct renderer {
   // draw the region with the given image
   void draw(const region& r, int image) {
     auto& S = solver;
-    run("draw_map", r.qty, r.first, S.levels[0].nei, position, part_of, seam_first, seams, S.hi[0], S.lo[0], S.hi[1], S.lo[1], 
+    run("draw_map", r.qty, r.first, S.levels[0].nei, S.levels[0].at, SX, part_of, seam_first, seams, S.hi[0], S.lo[0], S.hi[1], S.lo[1], 
       double(r.xcenter), double(xscale), xmin, xcount, xmats, nperiods, periods, steps, 
       images[image], width[image], height[image], limit(), out);
     }

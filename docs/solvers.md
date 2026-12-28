@@ -69,5 +69,5 @@ tests/compare_maps.py /tmp/a/ring.maps /tmp/b/ring.maps
 * `solver.cpp` puts the equations in a symmetric form shared by X and Y (`stencil_system`). A solver is a class with a small interface (`solver_backend`), which knows nothing about shapes or images.
 * The added solvers do not support `pretty_borders` (which can be set only in the code); `builtin` is used then.
 * `multigrid.cpp` contains the conjugate gradient method, preconditioned by multigrid. The coarse grids do not connect limbs which are separated by a thin gap.
-* `gpu.cpp` runs the same method on the GPU. The preconditioner works in single precision, the rest in double precision, and the final result is a sum of two doubles, since GPUs have no `long double`.
+* `gpu.cpp` runs the same method on the GPU, which also creates the coarse grids (except the last ones, which are so small that the CPU is faster); they are the same as the ones created by `multigrid.cpp`. The preconditioner works in single precision, the rest in double precision, and the final result is a sum of two doubles, since GPUs have no `long double`.
 * `gpu_kernels.cpp` is the code executed on the GPU. It is compiled when the program starts, as OpenCL C or CUDA C++; a few macros at the top hide the differences.

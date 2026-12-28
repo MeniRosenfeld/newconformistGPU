@@ -18,6 +18,7 @@ Apple maker: dividing frames into regions, cutting them in narrow places, and mo
 | `solver.cpp` | new: common interface of the added solvers, CHOLMOD |
 | `multigrid.cpp` | new: multigrid solver for the CPU |
 | `gpu.cpp`, `gpu_kernels.cpp` | new: OpenCL and CUDA |
+| `regions.cpp` | new: finding the regions of Bad Apple frames, and choosing the cuts; it replaces `compute_pixels`, `remove_line` and `split_and_process` of the original `badapple.cpp`, which visited all the pixels again after every cut |
 | `make-tiling.py` | new: draws patterns with hexagons and heptagons |
 | `badapple-render.sh` | new: renders a long video in parts |
 | `tests/` | new: comparing the solvers |
@@ -77,6 +78,7 @@ In the order of commits. Many of them can be used without the later ones, so the
 | the next one | Bad Apple maker: `-badapple-cut-memory`, preferring the cuts from the previous frame |
 | the next one | Bad Apple maker: tiles in small regions of large videos, and more points to align them |
 | the next one | Bad Apple maker: `-badapple-cut-exponent`, cutting small regions less |
+| the next one | Bad Apple maker: choosing the cuts using only the boundaries of regions; creating the equations and the coarse grids on the GPU; preparing the next frame while the GPU is busy |
 
 All the options are listed in [docs/bad-apple.md](docs/bad-apple.md#all-options), where the original ones are marked, and in [docs/solvers.md](docs/solvers.md). How the solvers and the GPU code are organized is described
 [there too](docs/solvers.md#for-developers).
@@ -96,6 +98,8 @@ This is the only addition which changes the mathematics, so here is how it works
 
 * `tests/shapes.sh` maps 7 shapes, including rings, a fork and a maze. The results of `builtin`, `multigrid`, `cholmod` and `gpu` agree up to 0.001 hyperbolic units, in the distance up to 15 from the main path. Farther away, `builtin` is not
   precise enough to compare with.
+* The equations and the coarse grids created by the GPU were compared with the ones created by the CPU, and they are the same.
+* When the cuts are chosen by `regions.cpp`, the images are identical, in every pixel, to the ones made by the older version which visited all the pixels, if there are no holes. The cuts leading to holes can be a bit shorter now.
 * Images drawn by the GPU were compared with a separate computation in quadruple precision.
 * The GPU code was developed with an emulated OpenCL device (PoCL). The CUDA version has also been run on a real NVIDIA GPU, in WSL2, but only for short tests so far. OpenCL has not been tested on a real GPU.
 * Soft cuts and the removal of specks have so far been tested only with synthetic animations.
