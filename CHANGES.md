@@ -80,6 +80,7 @@ In the order of commits. Many of them can be used without the later ones, so the
 | the next one | Bad Apple maker: `-badapple-cut-exponent`, cutting small regions less |
 | the next one | Bad Apple maker: choosing the cuts using only the boundaries of regions; creating the equations and the coarse grids on the GPU; preparing the next frame while the GPU is busy |
 | the next one | Bad Apple maker on the GPU: not computing digits which do not affect the image; starting from the solution of the last frame if almost nothing has changed |
+| the next one | GPU solver: less than half of the memory traffic; `-gpu-profile` |
 
 All the options are listed in [docs/bad-apple.md](docs/bad-apple.md#all-options), where the original ones are marked, and in [docs/solvers.md](docs/solvers.md). How the solvers and the GPU code are organized is described
 [there too](docs/solvers.md#for-developers).

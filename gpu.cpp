@@ -98,6 +98,8 @@ void read(handle h, void *data, size_t bytes) {
   check(clEnqueueReadBuffer(queue, h, CL_TRUE, 0, bytes, data, 0, nullptr, nullptr), "clEnqueueReadBuffer");
   }
 
+void finish() { check(clFinish(queue), "clFinish"); }
+
 void launch(kernel k, const char *name, int n, const vector<pair<const void*, size_t>>& args) {
   for(int i=0; i<isize(args); i++)
     check(clSetKernelArg(k, i, args[i].second, args[i].first), string("clSetKernelArg ") + std::to_string(i) + " of " + name);
@@ -165,6 +167,8 @@ void release(handle h) { cuMemFree(h); }
 void write(handle h, const void *data, size_t bytes) { check(cuMemcpyHtoD(h, data, bytes), "cuMemcpyHtoD"); }
 void read(handle h, void *data, size_t bytes) { check(cuMemcpyDtoH(data, h, bytes), "cuMemcpyDtoH"); }
 
+void finish() { check(cuCtxSynchronize(), "cuCtxSynchronize"); }
+
 void launch(kernel k, const char *name, int n, const vector<pair<const void*, size_t>>& args) {
   vector<void*> params;
   for(auto& a: args) params.push_back((void*) a.first);
@@ -176,10 +180,41 @@ void launch(kernel k, const char *name, int n, const vector<pair<const void*, si
 
 // --- common ---
 
+extern bool profile;
+void print_profile();
+
 void init() {
   if(initialized) return;
   initialized = true;
   init_device();
+  if(profile) atexit([] { print_profile(); });
+  }
+
+// the time taken by every kernel; measuring it makes everything slower
+bool profile;
+struct profile_data { ld time = 0; long long qty = 0; };
+std::map<string, profile_data> profiled;
+
+template<class T> void profiling(const string& name, const T& action) {
+  if(!profile) { action(); return; }
+  auto start = std::chrono::steady_clock::now();
+  action();
+  finish();
+  auto& p = profiled[name];
+  p.time += std::chrono::duration<ld>(std::chrono::steady_clock::now() - start).count();
+  p.qty++;
+  }
+
+void print_profile() {
+  vector<pair<ld, string>> v;
+  ld total = 0;
+  for(auto& p: profiled) v.emplace_back(-p.second.time, p.first), total += p.second.time;
+  sort(v.begin(), v.end());
+  printf("GPU profile: %.3Lf s in total\n", total);
+  for(auto& p: v) {
+    auto& d = profiled[p.second];
+    printf("  %8.3Lf s %5.1Lf%% %8lld times %9.4Lf ms each: %s\n", d.time, 100 * d.time / total, d.qty, 1000 * d.time / d.qty, p.second.c_str());
+    }
   }
 
 // an array in the memory of the GPU; the memory is reused when the size changes
@@ -203,9 +238,9 @@ struct buffer {
   
   void swap(buffer& b) { std::swap(h, b.h); std::swap(capacity, b.capacity); }
   
-  template<class T> void upload(const T *data, size_t qty) { need(qty * sizeof(T)); if(qty) write(h, data, qty * sizeof(T)); }
+  template<class T> void upload(const T *data, size_t qty) { need(qty * sizeof(T)); if(qty) profiling("copying to the GPU", [&] { write(h, data, qty * sizeof(T)); }); }
   template<class T> void upload(const vector<T>& v) { upload(v.data(), v.size()); }
-  template<class T> void download(T *data, size_t qty) { if(qty) read(h, data, qty * sizeof(T)); }
+  template<class T> void download(T *data, size_t qty) { if(qty) profiling("copying from the GPU", [&] { read(h, data, qty * sizeof(T)); }); }
   template<class T> void download(vector<T>& v) { download(v.data(), v.size()); }
   };
 
@@ -219,7 +254,7 @@ template<class... T> void run(const char *name, int n, const T&... args) {
   static std::map<string, kernel> kernels;
   if(!n) return;
   if(!kernels.count(name)) kernels[name] = find_kernel(name);
-  launch(kernels[name], name, n, { argument(n), argument(args)... });
+  profiling(n < 200000 ? name + string(" (small)") : string(name), [&] { launch(kernels[name], name, n, { argument(n), argument(args)... }); });
   }
 
 // --- solving the equations ---
@@ -227,7 +262,7 @@ template<class... T> void run(const char *name, int n, const T&... args) {
 struct multigrid_solver {
 
   // see mg_level
-  struct level { int n, width; buffer at, nei, weight, extra[2], inv[2], parent, child_start, child, x[2], b, d, r; int current; };
+  struct level { int n, width; buffer at, nei, weight, links, extra[2], inv[2], parent, child_start, child, x[2], b, d; int current; };
 
   std::deque<level> levels;
   int N;
@@ -235,7 +270,7 @@ struct multigrid_solver {
   int host_level;
   mg_hierarchy mg;
   
-  buffer diag[2], rhs[2], hi[2], lo[2], p, q, r, dx, partial, partial2;
+  buffer diag[2], rhs[2], hi[2], lo[2], p, pout, q, r, dx, partial, partial2;
   buffer ids, runs, boundary, root, slots, counts, failed;
   
   // the solution of the last frame, see keep_solution
@@ -255,7 +290,7 @@ struct multigrid_solver {
       L.extra[i].need(N * sizeof(float)); diag[i].need(N * sizeof(float)); rhs[i].need(N * sizeof(double));
       hi[i].need(N * sizeof(double)); lo[i].need(N * sizeof(double));
       }
-    for(auto b: {&p, &q, &r, &dx}) b->need(N * sizeof(double));
+    for(auto b: {&p, &pout, &q, &r, &dx}) b->need(N * sizeof(double));
     }
   
   // use the given equations
@@ -308,7 +343,10 @@ struct multigrid_solver {
       }
     for(int l=0; l<=host_level; l++) {
       auto& G = levels[l];
-      for(auto b: {&G.x[0], &G.x[1], &G.b, &G.d, &G.r}) b->need(G.n * sizeof(float));
+      for(auto b: {&G.x[0], &G.x[1], &G.b, &G.d}) b->need(G.n * sizeof(float));
+      if(l == host_level) break;
+      G.links.need(G.n * sizeof(int));
+      run("make_links", G.n, G.width, int(l == 0), G.nei, G.weight, G.extra[0], G.extra[1], G.links);
       }
     
     // the rest is computed by the CPU
@@ -379,25 +417,15 @@ struct multigrid_solver {
     inverse(l+1);
     }
   
-  void smooth(int l, int i, bool zero) {
-    const float hi = 2, lo = hi / mg_ratio, mid = (hi + lo) / 2, sigma = (hi + lo) / (hi - lo);
-    float rho = 1 / sigma;
+  // run a kernel which needs the equations of a level
+  template<class... T> void run_grid(const char *kernel, int n, int l, int i, const T&... args) {
     auto& G = levels[l];
-    for(int m=0; m<mg_smoothing; m++) {
-      float da = 0, ra = 1 / mid;
-      if(m) { float rho1 = 1 / (2 * sigma - rho); da = rho * rho1; ra = 4 * rho1 / (hi - lo); rho = rho1; }
-      if(zero && !m) {
-        G.current = 0;
-        run("smooth_first", G.n, G.inv[i], G.b, G.d, G.x[0], ra);
-        }
-      else {
-        run("smooth", G.n, G.width, int(l == 0), G.nei, G.weight, G.extra[i], G.inv[i], G.x[G.current], G.b, G.d, G.x[!G.current], da, ra);
-        G.current = !G.current;
-        }
-      }
+    run(kernel, n, G.width, int(l == 0), G.links, G.nei, G.weight, G.extra[i], G.inv[i], args...);
     }
   
-  void cycle(int l, int i) {
+  // The same as mg_hierarchy::cycle, but the consecutive steps are done together where possible, so that the memory is accessed
+  // less. In the finest grid, returns the scalar product of b and the solution.
+  double cycle(int l, int i) {
     auto& G = levels[l];
     if(l == host_level) {
       if(isize(mg.temp) < isize(mg.levels)) mg.temp.resize(mg.levels.size());
@@ -407,18 +435,40 @@ struct multigrid_solver {
       mg.cycle(0, i);
       G.x[0].upload(w.x);
       G.current = 0;
-      return;
+      return 0;
       }
-    smooth(l, i, true);
-    run("residual", G.n, G.width, int(l == 0), G.nei, G.weight, G.extra[i], G.x[G.current], G.b, G.r);
+    
+    static_assert(mg_smoothing >= 2, "smooth_start does two steps");
+    const float hi = 2, lo = hi / mg_ratio, mid = (hi + lo) / 2, sigma = (hi + lo) / (hi - lo);
+    float da[mg_smoothing], ra[mg_smoothing], rho = 1 / sigma;
+    da[0] = 0; ra[0] = 1 / mid;
+    for(int m=1; m<mg_smoothing; m++) { float rho1 = 1 / (2 * sigma - rho); da[m] = rho * rho1; ra[m] = 4 * rho1 / (hi - lo); rho = rho1; }
+    
+    auto smooth = [&] (int m) {
+      run_grid("smooth", G.n, l, i, G.b, G.d, G.x[G.current], G.x[!G.current], da[m], ra[m], int(m == mg_smoothing-1));
+      G.current = !G.current;
+      };
+    
+    G.current = 0;
+    run_grid("smooth_start", G.n, l, i, G.b, G.d, G.x[0], ra[0], da[1], ra[1]);
+    for(int m=2; m<mg_smoothing; m++) smooth(m);
+    
     auto& C = levels[l+1];
-    run("restrict_to", C.n, C.child_start, C.child, G.r, C.b);
+    run_grid("restrict_residual", C.n, l, i, G.b, G.x[G.current], C.child_start, C.child, C.b);
     cycle(l+1, i);
-    run("prolong_from", G.n, G.parent, C.x[C.current], G.x[G.current]);
-    smooth(l, i, false);
+    
+    run_grid("smooth_corrected", G.n, l, i, G.b, G.d, G.x[G.current], G.x[!G.current], G.parent, C.x[C.current], ra[0]);
+    G.current = !G.current;
+    const int last = mg_smoothing-1;
+    for(int m=1; m<last; m++) smooth(m);
+    if(l) { smooth(last); return 0; }
+    
+    double res = total("smooth_last", G.width, 1, G.links, G.nei, G.weight, G.extra[i], G.inv[i], G.b, G.d, G.x[G.current], G.x[!G.current], da[last], ra[last]);
+    G.current = !G.current;
+    return res;
     }
   
-  const int parts = 1 << 16, parts2 = 1 << 8;
+  const int parts = 1 << 18, parts2 = 1 << 8;
   
   // the sum of the partial results computed by the given kernel
   template<class... T> double total(const char *kernel, const T&... args) {
@@ -451,27 +501,24 @@ struct multigrid_solver {
     }
   
   // Solve for the right hand side in r, up to the given relative error; the result is in dx. Also stop when enough(),
-  // called every few iterations, returns true.
-  void approximate(int i, double precision, const std::function<bool()>& enough = nullptr) {
+  // called with the number of iterations done, returns true.
+  void approximate(int i, double precision, const std::function<bool(int)>& enough = nullptr) {
     run("clear", N, dx);
     double start = total("dot_product", r, r);
     if(!(start > 0)) return;
+    auto& L = levels[0];
     double scale = 1 / sqrt(start), now = start, rz = 0;
+    run("cg_rhs", N, r, L.b, scale);
     int iter = 0;
     while(now > start * precision * precision) {
       if(iter == 300) { printf("warning: multigrid does not converge\n"); break; }
-      run("cg_rhs", N, r, levels[0].b, scale);
-      cycle(0, i);
-      auto& z = levels[0].x[levels[0].current];
-      double rz1 = total("dot_product_float", r, z);
+      double rz1 = cycle(0, i) / scale;
       double beta = iter ? rz1 / rz : 0; rz = rz1;
-      run("cg_direction", N, z, p, beta);
-      run("cg_apply", N, levels[0].nei, diag[i], p, q);
-      double alpha = rz / total("dot_product", p, q);
-      run("cg_step", N, alpha, p, q, dx, r);
-      now = total("dot_product", r, r);
+      double alpha = rz / total("cg_direction", L.links, L.nei, diag[i], L.x[L.current], p, beta, pout, q);
+      p.swap(pout);
+      now = total("cg_step", alpha, p, q, dx, r, L.b, scale);
       iter++;
-      if(enough && iter % 3 == 0 && enough()) break;
+      if(enough && enough(iter)) break;
       }
     iterations += iter;
     }
@@ -597,16 +644,27 @@ struct renderer {
     
     bool good = false;
     for(int pass=0; pass<8 && !good; pass++) {
-      // the scale of X should be approximately known
+      // The scale of X should be approximately known. If it is not, guess that the regions are long; we check this later.
       if(!i && known) measure(true);
+      else if(!i) for(auto& r: regions) r.cscale = .02;
       run("exact_residual", N, S.levels[0].nei, S.diag[i], S.rhs[i], S.hi[i], S.lo[i], S.r);
-      run("clear", N, checked);
+      // the next iterations to remember the solution (0 = already done), and to measure the change since then
+      // more are always needed when starting from 0
+      int store = known ? 0 : 6, check = store + 3;
+      if(!store) run("clear", N, checked);
       // The error is about 50 times smaller after three more iterations. So, if the change was at most 0.02 units,
       // the current error is much smaller than that.
-      S.approximate(i, 1e-12, [&] {
-        if(!i && !known) return false;
+      S.approximate(i, 1e-12, [&] (int iter) {
+        if(iter == store) run("copy_solution", N, S.dx, checked);
+        if(iter < check) return false;
         find_change(i);
-        return good = change(i) < .02;
+        ld c = change(i);
+        if(c < .02) return good = true;
+        // this takes some time, so do it again only when we could be ready, even if the error is 1000 times smaller each time
+        int steps = c < 1e30 ? max(1, int(log(c / .02) / log(1000))) : 1;
+        check = iter + 3 * steps; store = check - 3;
+        if(store == iter) run("copy_solution", N, S.dx, checked);
+        return false;
         });
       double correction = S.largest(S.dx);
       if(!(correction < 1e10)) die("GPU solver failed");
@@ -622,10 +680,10 @@ struct renderer {
   
   bool seeded = false;
   
-  // the value of dx in the last call of find_change
+  // an earlier value of dx
   buffer checked;
   
-  // The largest distance by which the points have moved between the last two calls of find_change. For X, this uses cscale,
+  // The largest distance by which the points have moved, measured by find_change. For X, this uses cscale,
   // so it can be called again when it is corrected.
   ld change(int i) {
     ld res = 0;

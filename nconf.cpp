@@ -1675,6 +1675,7 @@ int main(int argc, char **argv) {
     else if(s == "-solver") set_solver(next_arg());
     #if CAP_GPU
     else if(s == "-gpu-device") gpu::device_id = atoi(next_arg());
+    else if(s == "-gpu-profile") gpu::profile = true;
     #endif
     else if(s == "-cm") computemap(pts);
     else if(s == "-sm") savemap(next_arg());

@@ -36,7 +36,7 @@ The GPU has to support double precision. There are two versions, made from the s
 * **CUDA**: `make nconf-cuda`. NVIDIA only. Needs the CUDA Toolkit; if it is not in `/usr/local/cuda`, use `make nconf-cuda CUDA_PATH=<directory>`. This is the version to use in WSL2 (Linux inside Windows), where
   NVIDIA usually does not provide OpenCL. See the [Bad Apple guide](bad-apple.md#windows) for the installation steps.
 
-`-gpu-device <number>` chooses another graphics card (default: 0). The name of the one which is used is printed at the start.
+`-gpu-device <number>` chooses another graphics card (default: 0). The name of the one which is used is printed at the start. `-gpu-profile` prints the time taken by every step at the end.
 
 What is done on the GPU:
 
@@ -73,7 +73,10 @@ tests/compare_maps.py /tmp/a/ring.maps /tmp/b/ring.maps
 * The added solvers do not support `pretty_borders` (which can be set only in the code); `builtin` is used then.
 * `multigrid.cpp` contains the conjugate gradient method, preconditioned by multigrid. The coarse grids do not connect limbs which are separated by a thin gap.
 * `gpu.cpp` runs the same method on the GPU, which also creates the coarse grids (except the last ones, which are so small that the CPU is faster); they are the same as the ones created by `multigrid.cpp`. The preconditioner works in single precision, the rest in double precision, and the final result is a sum of two doubles, since GPUs have no `long double`.
-* In the Bad Apple maker, `renderer::solve_visible` decides when to stop. The change of every point is measured every 3 iterations, as a distance in the hyperbolic plane (`measure_change`).
+* The speed is limited by the memory of the GPU, so the kernels are written to access it less. Points far from the boundary (over 99% of a typical frame) have 4 neighbors with the same weights, so a single number
+  describes their equations (`make_links`). Consecutive steps are done by one kernel where possible, for example the last step of smoothing also computes a scalar product. One iteration needs about 250 bytes per point.
+* To see which kernels take the most time, use `-gpu-profile`. The program waits for every kernel then, so it is slower.
+* In the Bad Apple maker, `renderer::solve_visible` decides when to stop. The change of every point during 3 iterations is measured, as a distance in the hyperbolic plane (`measure_change`).
 * It starts from the solution of the last frame (`seed`) if this is a much better start than zero, which is the case only if almost nothing has changed. When a boundary moves even by a single pixel, the old solution is completely wrong
   in the pixels next to it, in the hyperbolic metric. The solver gains a constant number of digits per iteration, so 2 or 3 correct digits elsewhere do not help; in our tests, such a start took slightly more iterations than zero.
 * `gpu_kernels.cpp` is the code executed on the GPU. It is compiled when the program starts, as OpenCL C or CUDA C++; a few macros at the top hide the differences.

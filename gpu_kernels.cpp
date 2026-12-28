@@ -247,78 +247,176 @@ KERNEL inverse_diagonal(int n, int W, int finest, GLOBAL const int *nei, GLOBAL 
   inv[k] = d > 0 ? 1/d : 0;
   }
 
+// Almost all the points are far from the boundary, and have 4 neighbors, which all have the weight of 1. The memory is the
+// bottleneck, so the equations of such points are given by a single number: the neighbors are k+1, k-(link>>16), k-1, 
+// and k+(link&65535). For the other points, link is 0, and we have to look at the other arrays.
+KERNEL make_links(int n, int W, int finest, GLOBAL const int *nei, GLOBAL const float *weight, 
+  GLOBAL const float *xextra, GLOBAL const float *yextra, GLOBAL uint *links) {
+  START
+  int qty = 0, right = 0, left = 0, up = 0, down = 0;
+  size_t at = (size_t) k * W;
+  links[k] = 0;
+  for(int j=0; j<W; j++) {
+    int k2 = nei[at+j];
+    if(k2 < 0) break;
+    if(!finest && weight[at+j] != 1) return;
+    qty++;
+    if(k2 == k+1) right = 1;
+    else if(k2 == k-1) left = 1;
+    else if(k2 < k) up = k - k2;
+    else down = k2 - k;
+    }
+  if(qty != 4 || !right || !left || !up || !down || up > 65535 || down > 65535) return;
+  if(xextra[k] != 0 || yextra[k] != 0) return;
+  links[k] = ((uint) up << 16) | (uint) down;
+  }
+
 // --- multigrid; see multigrid.cpp ---
 // weight is ignored in the finest grid, where W = 4 and any of the neighbors may be missing
 
-FN float mg_residual(int k, int W, int finest, GLOBAL const int *nei, GLOBAL const float *weight, 
-  GLOBAL const float *extra, GLOBAL const float *x, GLOBAL const float *b) {
-  float xk = x[k], s = b[k] - extra[k] * xk;
-  size_t at = (size_t) k * W;
-  if(finest) {
-    for(int j=0; j<4; j++) { int k2 = nei[at+j]; if(k2 >= 0) s += x[k2] - xk; }
-    }
-  else 
-    for(int j=0; j<W; j++) { int k2 = nei[at+j]; if(k2 < 0) break; s += weight[at+j] * (x[k2] - xk); }
+#define GRID_PARAMS int W, int finest, GLOBAL const uint *links, GLOBAL const int *nei, GLOBAL const float *weight, \
+  GLOBAL const float *extra, GLOBAL const float *inv
+#define GRID W, finest, links, nei, weight, extra, inv
+
+// The residual in k, where VALUE(k) is the current solution. There are several versions because the solution might be 
+// computed when it is needed, instead of storing it.
+#define RESIDUAL(VALUE) \
+  float xk = VALUE(k), s = b[k]; \
+  uint link = links[k]; \
+  if(link) { \
+    s += VALUE(k+1) - xk; \
+    s += VALUE(k-(int)(link >> 16)) - xk; \
+    s += VALUE(k-1) - xk; \
+    s += VALUE(k+(int)(link & 65535)) - xk; \
+    return s; \
+    } \
+  s -= extra[k] * xk; \
+  size_t at = (size_t) k * W; \
+  for(int j=0; j<W; j++) { \
+    int k2 = nei[at+j]; \
+    if(k2 < 0) { if(finest) continue; else break; } \
+    s += finest ? VALUE(k2) - xk : weight[at+j] * (VALUE(k2) - xk); \
+    } \
   return s;
+
+FN float inverse_at(int k, GLOBAL const uint *links, GLOBAL const float *inv) { return links[k] ? .25f : inv[k]; }
+
+FN float residual_of(int k, GRID_PARAMS, GLOBAL const float *b, GLOBAL const float *x) {
+  #define STORED(i) x[i]
+  RESIDUAL(STORED)
   }
 
-KERNEL residual(int n, int W, int finest, GLOBAL const int *nei, GLOBAL const float *weight, 
-  GLOBAL const float *extra, GLOBAL const float *x, GLOBAL const float *b, GLOBAL float *r) {
-  START
-  r[k] = mg_residual(k, W, finest, nei, weight, extra, x, b);
+// after one step from zero
+FN float residual_of_first(int k, GRID_PARAMS, GLOBAL const float *b, float ra) {
+  #define AFTER_FIRST(i) (ra * b[i] * inverse_at(i, links, inv))
+  RESIDUAL(AFTER_FIRST)
   }
 
-KERNEL smooth_first(int n, GLOBAL const float *inv, GLOBAL const float *b, GLOBAL float *d, GLOBAL float *x, float ra) {
-  START
-  x[k] = d[k] = ra * b[k] * inv[k];
+// after adding the correction from the coarser grid
+FN float residual_of_corrected(int k, GRID_PARAMS, GLOBAL const float *b, GLOBAL const float *x, 
+  GLOBAL const int *parent, GLOBAL const float *coarse) {
+  #define CORRECTED(i) (x[i] + coarse[parent[i]])
+  RESIDUAL(CORRECTED)
   }
 
-KERNEL smooth(int n, int W, int finest, GLOBAL const int *nei, GLOBAL const float *weight, 
-  GLOBAL const float *extra, GLOBAL const float *inv, GLOBAL const float *x, GLOBAL const float *b,
-  GLOBAL float *d, GLOBAL float *xout, float da, float ra) {
+// the first two steps of smoothing, starting from zero
+KERNEL smooth_start(int n, GRID_PARAMS, GLOBAL const float *b, GLOBAL float *d, GLOBAL float *xout, float ra0, float da, float ra) {
   START
-  float r = mg_residual(k, W, finest, nei, weight, extra, x, b);
-  float dk = ra * r * inv[k];
-  if(da != 0) dk += da * d[k];
+  float ik = inverse_at(k, links, inv), x0 = ra0 * b[k] * ik;
+  float dk = ra * residual_of_first(k, GRID, b, ra0) * ik + da * x0;
   d[k] = dk;
+  xout[k] = x0 + dk;
+  }
+
+// add the correction, and do the first step of smoothing
+KERNEL smooth_corrected(int n, GRID_PARAMS, GLOBAL const float *b, GLOBAL float *d, GLOBAL const float *x, GLOBAL float *xout,
+  GLOBAL const int *parent, GLOBAL const float *coarse, float ra) {
+  START
+  float dk = ra * residual_of_corrected(k, GRID, b, x, parent, coarse) * inverse_at(k, links, inv);
+  d[k] = dk;
+  xout[k] = CORRECTED(k) + dk;
+  }
+
+// the next steps; d is not needed after the last one
+KERNEL smooth(int n, GRID_PARAMS, GLOBAL const float *b, GLOBAL float *d, GLOBAL const float *x, GLOBAL float *xout, 
+  float da, float ra, int last) {
+  START
+  float dk = ra * residual_of(k, GRID, b, x) * inverse_at(k, links, inv) + da * d[k];
+  if(!last) d[k] = dk;
   xout[k] = x[k] + dk;
   }
 
-KERNEL restrict_to(int n, GLOBAL const int *child_start, GLOBAL const int *child, GLOBAL const float *r, GLOBAL float *b) {
+// the residual, summed over the children; the parameters are those of the finer grid
+KERNEL restrict_residual(int n, GRID_PARAMS, GLOBAL const float *b, GLOBAL const float *x, 
+  GLOBAL const int *child_start, GLOBAL const int *child, GLOBAL float *coarse_b) {
   START
   float s = 0;
-  for(int i=child_start[k]; i<child_start[k+1]; i++) s += r[child[i]];
-  b[k] = s;
-  }
-
-KERNEL prolong_from(int n, GLOBAL const int *parent, GLOBAL const float *coarse, GLOBAL float *x) {
-  START
-  x[k] += coarse[parent[k]];
+  for(int i=child_start[k]; i<child_start[k+1]; i++) s += residual_of(child[i], GRID, b, x);
+  coarse_b[k] = s;
   }
 
 // --- conjugate gradients ---
+// Some of these kernels also compute a sum over all the points, as n partial sums; N is the number of points.
+#define ALL_POINTS(i) for(int i=k; i<N; i+=n)
+
+// the last step of smoothing, and the scalar product of b and the result
+KERNEL smooth_last(int n, int N, GRID_PARAMS, GLOBAL const float *b, GLOBAL const float *d, GLOBAL const float *x, GLOBAL float *xout, 
+  float da, float ra, GLOBAL double *res) {
+  START
+  double s = 0;
+  ALL_POINTS(i) {
+    float xi = x[i] + (ra * residual_of(i, GRID, b, x) * inverse_at(i, links, inv) + da * d[i]);
+    xout[i] = xi;
+    s += (double) b[i] * xi;
+    }
+  res[k] = s;
+  }
 
 KERNEL cg_rhs(int n, GLOBAL const double *r, GLOBAL float *b, double scale) {
   START
   b[k] = r[k] * scale;
   }
 
-KERNEL cg_direction(int n, GLOBAL const float *z, GLOBAL double *p, double beta) {
+// the new direction pout, q = the matrix times pout, and their scalar product
+KERNEL cg_direction(int n, int N, GLOBAL const uint *links, GLOBAL const int *nei, GLOBAL const float *diag, 
+  GLOBAL const float *z, GLOBAL const double *p, double beta, GLOBAL double *pout, GLOBAL double *q, GLOBAL double *res) {
   START
-  p[k] = beta == 0 ? z[k] : z[k] + beta * p[k];
+  #define DIRECTION(i) (beta == 0 ? z[i] : z[i] + beta * p[i])
+  double sum = 0;
+  ALL_POINTS(i) {
+    double pi = DIRECTION(i), s;
+    uint link = links[i];
+    if(link) {
+      s = 4 * pi;
+      s -= DIRECTION(i+1);
+      s -= DIRECTION(i-(int)(link >> 16));
+      s -= DIRECTION(i-1);
+      s -= DIRECTION(i+(int)(link & 65535));
+      }
+    else {
+      s = diag[i] * pi;
+      for(int j=0; j<4; j++) { int k2 = nei[4*(size_t)i+j]; if(k2 >= 0) s -= DIRECTION(k2); }
+      }
+    pout[i] = pi;
+    q[i] = s;
+    sum += pi * s;
+    }
+  res[k] = sum;
   }
 
-KERNEL cg_apply(int n, GLOBAL const int *nei, GLOBAL const float *diag, GLOBAL const double *p, GLOBAL double *q) {
+// update the solution and the residual; also compute its square, and b for the next iteration
+KERNEL cg_step(int n, int N, double alpha, GLOBAL const double *p, GLOBAL const double *q, GLOBAL double *x, GLOBAL double *r, 
+  GLOBAL float *b, double scale, GLOBAL double *res) {
   START
-  double s = diag[k] * p[k];
-  for(int j=0; j<4; j++) { int k2 = nei[4*(size_t)k+j]; if(k2 >= 0) s -= p[k2]; }
-  q[k] = s;
-  }
-
-KERNEL cg_step(int n, double alpha, GLOBAL const double *p, GLOBAL const double *q, GLOBAL double *x, GLOBAL double *r) {
-  START
-  x[k] += alpha * p[k];
-  r[k] -= alpha * q[k];
+  double s = 0;
+  ALL_POINTS(i) {
+    x[i] += alpha * p[i];
+    double ri = r[i] - alpha * q[i];
+    r[i] = ri;
+    b[i] = ri * scale;
+    s += ri * ri;
+    }
+  res[k] = s;
   }
 
 KERNEL clear(int n, GLOBAL double *x) {
@@ -328,13 +426,6 @@ KERNEL clear(int n, GLOBAL double *x) {
 
 // n partial sums of N products
 KERNEL dot_product(int n, int N, GLOBAL const double *a, GLOBAL const double *b, GLOBAL double *res) {
-  START
-  double s = 0;
-  for(int i=k; i<N; i+=n) s += a[i] * b[i];
-  res[k] = s;
-  }
-
-KERNEL dot_product_float(int n, int N, GLOBAL const double *a, GLOBAL const float *b, GLOBAL double *res) {
   START
   double s = 0;
   for(int i=k; i<N; i+=n) s += a[i] * b[i];
@@ -427,16 +518,15 @@ KERNEL measure_map(int n, GLOBAL const int *chunk, GLOBAL const int *nei,
   res[4*k] = sx; res[4*k+1] = sy; res[4*k+2] = closest; res[4*k+3] = where;
   }
 
-// How much the solution has changed since the last check, as distances in the hyperbolic plane: for the points chunk[k] ..
+// How much the solution has changed since checked was stored, as distances in the hyperbolic plane: for the points chunk[k] ..
 // chunk[k+1]-1, the largest one. The current solution is hi+lo+dx, and it was hi+lo+checked. The points closer than limit to
 // the boundary are not drawn, so they do not matter. For X, the result has to be multiplied by xscale / pi.
 KERNEL measure_change(int n, GLOBAL const int *chunk, int is_y, double limit, GLOBAL const double *yhi, GLOBAL const double *ylo,
-  GLOBAL const double *dx, GLOBAL double *checked, GLOBAL double *res) {
+  GLOBAL const double *dx, GLOBAL const double *checked, GLOBAL double *res) {
   START
   double largest = 0;
   for(int i=chunk[k]; i<chunk[k+1]; i++) {
     double change = fabs(dx[i] - checked[i]);
-    checked[i] = dx[i];
     dd y = make_dd(yhi[i], ylo[i]);
     if(is_y) y = dd_add(y, make_dd(dx[i], 0));
     double z = fabs(boundary_distance(y.hi, y.lo, y.hi > .5));
@@ -450,6 +540,11 @@ KERNEL measure_change(int n, GLOBAL const int *chunk, int is_y, double limit, GL
     if(d > largest) largest = d;
     }
   res[k] = largest;
+  }
+
+KERNEL copy_solution(int n, GLOBAL const double *from, GLOBAL double *to) {
+  START
+  to[k] = from[k];
   }
 
 // Start from the solution of the last frame. mode: 0 = the same, 1 = with the ends exchanged. There are no old numbers in the
