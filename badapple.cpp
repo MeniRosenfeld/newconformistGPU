@@ -55,6 +55,15 @@ int badapple_cut = 0;
 // a region is cut if going around it is this many times longer than the cut; larger = fewer cuts
 ld badapple_cut_ratio = 20;
 
+// Jumping tiles are the most visible in large regions, and cuts are the most visible in small ones. So, the ratio above is for
+// a region as large as the whole image, and it is multiplied by (size of the image / size of the region) to this power,
+// where the size is the square root of the area. 0 = the same ratio for all regions
+ld badapple_cut_exponent = 0;
+
+ld cut_ratio_for(size_t area) {
+  return max<ld>(badapple_cut_ratio, 0) * pow(sqrt(ld(SX) * SY / max<size_t>(area, 1)), badapple_cut_exponent);
+  }
+
 // GPU only: Regions which are not cut are still divided into parts in the same way, using this ratio. The parts are
 // moved independently, and the image is bent a bit between them. 0 = do not divide
 ld badapple_soft_ratio = 0;
@@ -937,6 +946,7 @@ void split_and_process(const vector<ipoint>& origpixels, int s) {
   ld preferred = HUGE_VAL;
   ipoint pcl1, pcl2;
   bool pdeep = false;
+  const ld ratio = cut_ratio_for(origpixels.size());
 
   // pairs of indices such that we get from one to the other one by going straight, and the distances
   vector<array<int, 3>> facing;
@@ -965,7 +975,6 @@ void split_and_process(const vector<ipoint>& origpixels, int s) {
       if(!idist) continue;
       ld val = ld(dist+1) / idist;
       
-      ld ratio = max<ld>(badapple_cut_ratio, 0);
       // most cuts are too bad to matter, whatever was in the previous frame
       if(val * min<ld>(ratio, 20) < badapple_cut_memory) {
         ld pval = val * ratio / memory_factor(similar_to_last(oxy, xy, s));
@@ -982,7 +991,7 @@ void split_and_process(const vector<ipoint>& origpixels, int s) {
 
       bestval = val, cl1 = oxy, cl2 = xy, ii = i, ij = j;
       }
-    printf("indices = %d,%d\n", ii, ij);
+    printf("indices = %d,%d, cut ratio = %.1f\n", ii, ij, double(ratio));
     }
 
   if(!(preferred < 1)) {

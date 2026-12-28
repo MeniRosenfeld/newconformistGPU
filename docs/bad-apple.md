@@ -86,7 +86,7 @@ Render a few seconds first, from a place with a lot of movement:
 
 ```bash
 FROM=1800 TO=1920 ./badapple-render.sh ./nconf-cuda input.mkv render \
-  -solver gpu -edge-boundary -badapple-cut 4 -badapple-cut-ratio 20 \
+  -solver gpu -edge-boundary -badapple-cut 4 -badapple-cut-ratio 20 -badapple-cut-exponent 1 \
   -badapple-encode "-vf pad=3840:2160:480:0 -c:v libx264 -crf 14 -pix_fmt yuv420p"
 ```
 
@@ -135,6 +135,9 @@ How much the image jumps, measured in a short synthetic animation of this figure
 | `-badapple-cut-ratio 1000 -badapple-soft-cut-ratio 8` | 15% | few |
 
 * `-badapple-cut-ratio`: how much longer than the cut the way around has to be. Lower = more lines, less movement. Try values from 10 to 80.
+* `-badapple-cut-exponent`: jumping tiles are the most visible in large regions, and lines are the most visible in small ones, so it is better to cut small regions less. With this option, `-badapple-cut-ratio` is for a region as large
+  as the whole image, and the ratio used is *ratio* · (*size of the image* / *size of the region*)<sup>*exponent*</sup>, where the size is the square root of the area. For example, with the ratio of 20 and the exponent of 1, a region with
+  1/4 of the area of the image uses 40, and one with 1/100 of the area uses 200. 0 = the same ratio for all regions.
 * `-badapple-cut-memory`: how much the cuts from the previous frame are preferred. With 2, a cut created at the ratio of 20 can remain until the ratio is 10.
 * `-badapple-soft-cut-ratio`: the same for soft cuts. Values from 6 to 10 are reasonable; below 6, tiles are bent in clearly visible places.
 * `-badapple-cut`: the width of the lines. The default is proportional to the height (18 pixels for 2160 lines); 4 is enough in large videos.
@@ -165,6 +168,7 @@ These were not described in the original documentation, so the descriptions are 
 | `-edge-boundary` | off | Less distortion in long narrow branches. Recommended if there are few cuts. |
 | `-badapple-cut <pixels>` | 3 * | The width of the cuts. |
 | `-badapple-cut-ratio <ratio>` | 20 | When to cut; see above. Regions with holes are cut anyway, and so are the branches which are too deep for the available precision (on the GPU, only if they are wide enough for the tiles to be visible). |
+| `-badapple-cut-exponent <exponent>` | 0 (off) | Cut small regions less; see above. |
 | `-badapple-cut-memory <factor>` | 2 | How much better the cuts similar to the ones in the previous frame are considered to be. 1 = choose the cuts in every frame separately, as in the original. |
 | `-badapple-soft-cut-ratio <ratio>` | 0 (off) | Soft cuts; see above. Needs `-solver gpu`. Works best with patterns having the symmetries of the {7,3} tiling, such as the ones created by `make-tiling.py`. |
 | `-badapple-min-speck <pixels>` | 4 * | Specks with fewer pixels are ignored: the region around covers them. 0 = keep all. |

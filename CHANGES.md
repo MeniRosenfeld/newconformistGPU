@@ -76,6 +76,7 @@ In the order of commits. Many of them can be used without the later ones, so the
 | the next one | Bad Apple maker: showing the progress, and detecting that the program is stuck |
 | the next one | Bad Apple maker: `-badapple-cut-memory`, preferring the cuts from the previous frame |
 | the next one | Bad Apple maker: tiles in small regions of large videos, and more points to align them |
+| the next one | Bad Apple maker: `-badapple-cut-exponent`, cutting small regions less |
 
 All the options are listed in [docs/bad-apple.md](docs/bad-apple.md#all-options), where the original ones are marked, and in [docs/solvers.md](docs/solvers.md). How the solvers and the GPU code are organized is described
 [there too](docs/solvers.md#for-developers).
