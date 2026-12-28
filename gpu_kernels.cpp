@@ -405,14 +405,15 @@ KERNEL cg_direction(int n, int N, GLOBAL const uint *links, GLOBAL const int *ne
   }
 
 // update the solution and the residual; also compute its square, and b for the next iteration
-KERNEL cg_step(int n, int N, double alpha, GLOBAL const double *p, GLOBAL const double *q, GLOBAL double *x, GLOBAL double *r, 
-  GLOBAL float *b, double scale, GLOBAL double *res) {
+// (the results go to other arrays, because replacing the numbers in the same ones seems to be slower)
+KERNEL cg_step(int n, int N, double alpha, GLOBAL const double *p, GLOBAL const double *q, GLOBAL const double *x, GLOBAL const double *r, 
+  GLOBAL double *xout, GLOBAL double *rout, GLOBAL float *b, double scale, GLOBAL double *res) {
   START
   double s = 0;
   ALL_POINTS(i) {
-    x[i] += alpha * p[i];
+    xout[i] = x[i] + alpha * p[i];
     double ri = r[i] - alpha * q[i];
-    r[i] = ri;
+    rout[i] = ri;
     b[i] = ri * scale;
     s += ri * ri;
     }
@@ -450,16 +451,22 @@ KERNEL partial_max(int n, int N, GLOBAL const double *a, GLOBAL double *res) {
 KERNEL exact_residual(int n, GLOBAL const int *nei, GLOBAL const float *diag, GLOBAL const double *rhs, 
   GLOBAL const double *hi, GLOBAL const double *lo, GLOBAL double *r) {
   START
-  dd xk = make_dd(hi[k], lo[k]), s = make_dd(rhs[k], 0);
-  double others = diag[k];
+  // s is the sum of the greater parts, and rest is the sum of everything which is much smaller, including the errors of s
+  double xh = hi[k], xl = lo[k], s = rhs[k], rest = 0, others = diag[k];
   for(int j=0; j<4; j++) {
     int k2 = nei[4*(size_t)k+j];
     if(k2 < 0) continue;
-    s = dd_add(s, dd_sub(make_dd(hi[k2], lo[k2]), xk));
+    dd d = two_sum(hi[k2], -xh), t = two_sum(s, d.hi);
+    s = t.hi;
+    rest += t.lo + d.lo + (lo[k2] - xl);
     others -= 1;
     }
-  if(others != 0) s = dd_sub(s, dd_mul(xk, others));
-  r[k] = s.hi;
+  if(others != 0) {
+    dd d = dd_mul(make_dd(xh, xl), -others), t = two_sum(s, d.hi);
+    s = t.hi;
+    rest += t.lo + d.lo;
+    }
+  r[k] = s + rest;
   }
 
 KERNEL add_correction(int n, GLOBAL const double *dx, GLOBAL double *hi, GLOBAL double *lo) {
@@ -495,7 +502,11 @@ FN int is_visible(GLOBAL const int *nei, int i) {
   return 1;
   }
 
-// For the points chunk[k] .. chunk[k+1]-1: the sums of squared differences of X and Y, which tell us how
+// The points chunk[c] .. chunk[c+1]-1 are divided between CHUNK_THREADS consecutive threads.
+#define CHUNK_THREADS 64
+#define CHUNK_LOOP(i) for(int i=chunk[k/CHUNK_THREADS]+k%CHUNK_THREADS; i<chunk[k/CHUNK_THREADS+1]; i+=CHUNK_THREADS)
+
+// For every part of a chunk: the sums of squared differences of X and Y, which tell us how
 // X should be scaled, the smallest distance of Y from the boundary in a visible point, and this point. Points close to the boundary, and to
 // the ends of the band (unless this is a ring), are less accurate, so they have smaller weights.
 KERNEL measure_map(int n, GLOBAL const int *chunk, GLOBAL const int *nei, 
@@ -503,7 +514,7 @@ KERNEL measure_map(int n, GLOBAL const int *chunk, GLOBAL const int *nei,
   START
   double sx = 0, sy = 0, closest = 1;
   int where = -1;
-  for(int i=chunk[k]; i<chunk[k+1]; i++) {
+  CHUNK_LOOP(i) {
     double x = xhi[i], y = yhi[i];
     double distance = boundary_distance(y, ylo[i], y > .5);
     if(distance < closest && is_visible(nei, i)) closest = distance, where = i;
@@ -518,14 +529,14 @@ KERNEL measure_map(int n, GLOBAL const int *chunk, GLOBAL const int *nei,
   res[4*k] = sx; res[4*k+1] = sy; res[4*k+2] = closest; res[4*k+3] = where;
   }
 
-// How much the solution has changed since checked was stored, as distances in the hyperbolic plane: for the points chunk[k] ..
-// chunk[k+1]-1, the largest one. The current solution is hi+lo+dx, and it was hi+lo+checked. The points closer than limit to
+// How much the solution has changed since checked was stored, as distances in the hyperbolic plane: for every part
+// of a chunk, the largest one. The current solution is hi+lo+dx, and it was hi+lo+checked. The points closer than limit to
 // the boundary are not drawn, so they do not matter. For X, the result has to be multiplied by xscale / pi.
 KERNEL measure_change(int n, GLOBAL const int *chunk, int is_y, double limit, GLOBAL const double *yhi, GLOBAL const double *ylo,
   GLOBAL const double *dx, GLOBAL const double *checked, GLOBAL double *res) {
   START
   double largest = 0;
-  for(int i=chunk[k]; i<chunk[k+1]; i++) {
+  CHUNK_LOOP(i) {
     double change = fabs(dx[i] - checked[i]);
     dd y = make_dd(yhi[i], ylo[i]);
     if(is_y) y = dd_add(y, make_dd(dx[i], 0));
@@ -679,12 +690,13 @@ FN mat locate(mat M, dd e, double y, int nperiods, GLOBAL const double *periods,
 // For every candidate matrix, the sum of the distances d between the given points and their previous locations;
 // or more precisely, of cosh(d/2)-1, but at most 1.
 // points: x and y in band coordinates, and the previous location in Minkowski coordinates
-KERNEL align_images(int n, GLOBAL const double *candidates, int npoints, GLOBAL const double *points, 
+// Every sum is divided between the given number of consecutive threads.
+KERNEL align_images(int n, int threads, GLOBAL const double *candidates, int npoints, GLOBAL const double *points, 
   int nperiods, GLOBAL const double *periods, GLOBAL const double *steps, GLOBAL double *res) {
   START
   double total = 0;
-  mat C = mat_load(candidates + 9*k);
-  for(int i=0; i<npoints; i++) {
+  mat C = mat_load(candidates + 9*(k/threads));
+  for(int i=k%threads; i<npoints; i+=threads) {
     GLOBAL const double *p = points + 5*i;
     double x = p[0], ix = rint(x);
     mat M = C;

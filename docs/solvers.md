@@ -55,7 +55,7 @@ Expect about 200 bytes of GPU memory and 300 bytes of normal memory per mapped p
   up to about 33 units, and the GPU version of the Bad Apple maker up to about 50. With the `builtin` solver, points farther than about 20 units are not reliable.
 
 * In the GPU version of the Bad Apple maker, the solver stops when the points no longer move: all the points which are drawn should be within a small fraction of 0.02 units from the exact solution of the equations
-  (at most 0.002 in our tests). Digits which would not change the image are not computed. Static images are still computed to the full precision.
+  (at most 0.004 in our tests). Digits which would not change the image are not computed. Static images are still computed to the full precision.
 
 ## Testing
 

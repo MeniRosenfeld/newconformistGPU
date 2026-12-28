@@ -192,7 +192,7 @@ void init() {
 
 // the time taken by every kernel; measuring it makes everything slower
 bool profile;
-struct profile_data { ld time = 0; long long qty = 0; };
+struct profile_data { ld time = 0, longest = 0; long long qty = 0; };
 std::map<string, profile_data> profiled;
 
 template<class T> void profiling(const string& name, const T& action) {
@@ -201,7 +201,8 @@ template<class T> void profiling(const string& name, const T& action) {
   action();
   finish();
   auto& p = profiled[name];
-  p.time += std::chrono::duration<ld>(std::chrono::steady_clock::now() - start).count();
+  ld time = std::chrono::duration<ld>(std::chrono::steady_clock::now() - start).count();
+  p.time += time; p.longest = max(p.longest, time);
   p.qty++;
   }
 
@@ -213,7 +214,7 @@ void print_profile() {
   printf("GPU profile: %.3Lf s in total\n", total);
   for(auto& p: v) {
     auto& d = profiled[p.second];
-    printf("  %8.3Lf s %5.1Lf%% %8lld times %9.4Lf ms each: %s\n", d.time, 100 * d.time / total, d.qty, 1000 * d.time / d.qty, p.second.c_str());
+    printf("  %8.3Lf s %5.1Lf%% %8lld times %9.4Lf ms each, longest %9.3Lf ms: %s\n", d.time, 100 * d.time / total, d.qty, 1000 * d.time / d.qty, 1000 * d.longest, p.second.c_str());
     }
   }
 
@@ -270,7 +271,7 @@ struct multigrid_solver {
   int host_level;
   mg_hierarchy mg;
   
-  buffer diag[2], rhs[2], hi[2], lo[2], p, pout, q, r, dx, partial, partial2;
+  buffer diag[2], rhs[2], hi[2], lo[2], p, pout, q, r, rout, dx, dxout, partial, partial2;
   buffer ids, runs, boundary, root, slots, counts, failed;
   
   // the solution of the last frame, see keep_solution
@@ -290,7 +291,7 @@ struct multigrid_solver {
       L.extra[i].need(N * sizeof(float)); diag[i].need(N * sizeof(float)); rhs[i].need(N * sizeof(double));
       hi[i].need(N * sizeof(double)); lo[i].need(N * sizeof(double));
       }
-    for(auto b: {&p, &pout, &q, &r, &dx}) b->need(N * sizeof(double));
+    for(auto b: {&p, &pout, &q, &r, &rout, &dx, &dxout}) b->need(N * sizeof(double));
     }
   
   // use the given equations
@@ -468,7 +469,7 @@ struct multigrid_solver {
     return res;
     }
   
-  const int parts = 1 << 18, parts2 = 1 << 8;
+  const int parts = 1 << 18, parts2 = 1 << 12;
   
   // the sum of the partial results computed by the given kernel
   template<class... T> double total(const char *kernel, const T&... args) {
@@ -516,7 +517,8 @@ struct multigrid_solver {
       double beta = iter ? rz1 / rz : 0; rz = rz1;
       double alpha = rz / total("cg_direction", L.links, L.nei, diag[i], L.x[L.current], p, beta, pout, q);
       p.swap(pout);
-      now = total("cg_step", alpha, p, q, dx, r, L.b, scale);
+      now = total("cg_step", alpha, p, q, dx, r, dxout, rout, L.b, scale);
+      dx.swap(dxout); r.swap(rout);
       iter++;
       if(enough && enough(iter)) break;
       }
@@ -689,17 +691,17 @@ struct renderer {
     ld res = 0;
     for(int k=0; k<isize(changes); k++) {
       // xscale / pi = 1 / cscale
-      ld d = i ? ld(changes[k]) : changes[k] / regions[chunk_owner[k]].cscale;
+      ld d = i ? ld(changes[k]) : changes[k] / regions[chunk_owner[k / chunk_threads]].cscale;
       if(!(d < 1e300)) return HUGE_VAL;
       res = max(res, d);
       }
     return res;
     }
   
-  vector<double> changes;    // for every chunk
+  vector<double> changes;    // for every chunk and thread
   
   void find_change(int i) {
-    int n = size(chunk_owner);
+    int n = size(chunk_owner) * chunk_threads;
     result.need(n * sizeof(double));
     auto& S = solver;
     run("measure_change", n, chunks, i, limit(), S.hi[1], S.lo[1], S.dx, checked, result);
@@ -761,10 +763,12 @@ struct renderer {
   
   // the region of every chunk
   vector<int> chunk_owner;
+  // the number of results from every chunk, as in gpu_kernels.cpp
+  static const int chunk_threads = 64;
   
   // divide the regions into small parts, for measure and change
   void set_chunks() {
-    const int chunk_size = 1024;
+    const int chunk_size = 1 << 14;
     vector<int> bounds;
     chunk_owner.clear();
     for(int i=0; i<isize(regions); i++) 
@@ -776,7 +780,7 @@ struct renderer {
   // compute depth for all regions, and also cscale if we know X; returns the greatest depth
   ld measure(bool known_x) {
     auto& owner = chunk_owner;
-    int n = size(owner);
+    int n = size(owner) * chunk_threads;
     result.need(4 * n * sizeof(double));
     auto& S = solver;
     run("measure_map", n, chunks, S.levels[0].nei, S.hi[0], S.lo[0], S.hi[1], S.lo[1], result);
@@ -785,7 +789,7 @@ struct renderer {
     auto depth_of = [] (double z) { return z > 0 ? band_y(z, 0) : HUGE_VAL; };
     for(auto& r: regions) r.too_deep.clear();
     for(int i=0; i<n; i++) {
-      int r = owner[i];
+      int r = owner[i / chunk_threads];
       double z = data[4*i+2];
       sx[r] += data[4*i]; sy[r] += data[4*i+1]; closest[r] = min(closest[r], z);
       if(depth_of(z) > max_depth) regions[r].too_deep.emplace_back(depth_of(z), int(data[4*i+3]));
@@ -817,9 +821,13 @@ struct renderer {
     data.reserve(9 * cand.size());
     for(auto& T: cand) flatten(data, T);
     candidates.upload(data);
-    result.need(res.size() * sizeof(double));
-    run("align_images", size(cand), candidates, npoints, points, nperiods, periods, steps, result);
-    result.download(res);
+    // use enough threads even if there are not many candidates
+    int threads = max(1, min(npoints, 16384 / max(isize(cand), 1)));
+    vector<double> sums(cand.size() * threads);
+    result.need(sums.size() * sizeof(double));
+    run("align_images", size(sums), threads, candidates, npoints, points, nperiods, periods, steps, result);
+    result.download(sums);
+    for(int i=0; i<isize(sums); i++) res[i / threads] += sums[i];
     return res;
     }
   
