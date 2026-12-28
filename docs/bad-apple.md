@@ -86,7 +86,7 @@ Render a few seconds first, from a place with a lot of movement:
 
 ```bash
 FROM=1800 TO=1920 ./badapple-render.sh ./nconf-cuda input.mkv render \
-  -solver gpu -edge-boundary -badapple-cut 4 -badapple-cut-ratio 1000 -badapple-soft-cut-ratio 8 \
+  -solver gpu -edge-boundary -badapple-cut 4 -badapple-cut-ratio 20 \
   -badapple-encode "-vf pad=3840:2160:480:0 -c:v libx264 -crf 14 -pix_fmt yuv420p"
 ```
 
@@ -116,7 +116,10 @@ ffmpeg -i render/video-0-13140.mkv -i original.mkv -map 0:v -map 1:a -c copy -sh
 A single image cannot stay in place everywhere in a large region while the shape of this region is changing. If one end of the region matches the previous frame, the other end jumps. The original solution is to cut the regions in
 narrow places, so each piece can follow its own part of the picture; the cuts are visible as lines without tiles.
 
-This fork adds *soft cuts*. The region is still mapped as a whole, so there is no line. But it is divided into parts in its narrow passages, every part is moved independently, and the tiles in the passages are bent a
+The original program chooses the cuts in every frame separately, so they can flicker: a cut appears, disappears, or jumps to another place. Here, the cuts similar to the ones in the previous frame are preferred
+(`-badapple-cut-memory`). In a noisy synthetic animation, this reduced the number of cuts which appear or disappear from 1.1 to 0.05 per frame.
+
+This fork also adds *soft cuts*, which are off by default, and experimental: whether they look better depends on the video. The region is still mapped as a whole, so there is no line. But it is divided into parts in its narrow passages, every part is moved independently, and the tiles in the passages are bent a
 bit to connect them. The symmetries of the tiling are used to keep the bending small.
 
 ![ordinary cuts and soft cuts](cuts.png)
@@ -131,7 +134,8 @@ How much the image jumps, measured in a short synthetic animation of this figure
 | `-badapple-cut-ratio 1000` | more than 50% | few |
 | `-badapple-cut-ratio 1000 -badapple-soft-cut-ratio 8` | 15% | few |
 
-* `-badapple-cut-ratio`: how much longer than the cut the way around has to be. Lower = more lines, less movement.
+* `-badapple-cut-ratio`: how much longer than the cut the way around has to be. Lower = more lines, less movement. Try values from 10 to 80.
+* `-badapple-cut-memory`: how much the cuts from the previous frame are preferred. With 2, a cut created at the ratio of 20 can remain until the ratio is 10.
 * `-badapple-soft-cut-ratio`: the same for soft cuts. Values from 6 to 10 are reasonable; below 6, tiles are bent in clearly visible places.
 * `-badapple-cut`: the width of the lines. The default is proportional to the height (18 pixels for 2160 lines); 4 is enough in large videos.
 
@@ -161,6 +165,7 @@ These were not described in the original documentation, so the descriptions are 
 | `-edge-boundary` | off | Less distortion in long narrow branches. Recommended if there are few cuts. |
 | `-badapple-cut <pixels>` | 3 * | The width of the cuts. |
 | `-badapple-cut-ratio <ratio>` | 20 | When to cut; see above. Regions with holes are cut anyway, and so are the branches which are too deep for the available precision (on the GPU, only if they are wide enough for the tiles to be visible). |
+| `-badapple-cut-memory <factor>` | 2 | How much better the cuts similar to the ones in the previous frame are considered to be. 1 = choose the cuts in every frame separately, as in the original. |
 | `-badapple-soft-cut-ratio <ratio>` | 0 (off) | Soft cuts; see above. Needs `-solver gpu`. Works best with patterns having the symmetries of the {7,3} tiling, such as the ones created by `make-tiling.py`. |
 | `-badapple-min-speck <pixels>` | 4 * | Specks with fewer pixels are ignored: the region around covers them. 0 = keep all. |
 | `-badapple-min-region <pixels>` | 100 * | Regions with fewer pixels are left without tiles. |
@@ -175,10 +180,11 @@ original program, where they could not be changed.
 ## Problems and solutions
 
 * **The rendering stops for no reason**: turn off sleep mode in Windows for the time of the rendering; the GPU might not work in WSL2 after waking up. Then run the same command again.
-* **The tiles jump between frames**: use soft cuts, or a lower `-badapple-cut-ratio`.
+* **The tiles jump between frames**: use a lower `-badapple-cut-ratio`, or try soft cuts.
+* **The cuts flicker**: increase `-badapple-cut-memory`.
 * **White or black lines without tiles**: these are the cuts. Make them thinner with `-badapple-cut`.
 * **Small blocks without tiles near the edges**: cuts caused by noise in the video. Increase `-badapple-min-speck`. The number of cuts can be checked with `grep -c "removing line" render/part-*.log`.
 * **Small details disappear completely**: decrease `-badapple-min-speck`.
 * **Changing the options has no effect**: the parts finished earlier are reused; use a new directory.
-* **"this state is for other settings"**: the saved state comes from a video of another size, or from another solver.
+* **"this state is for other settings"**: the saved state comes from a video of another size, another solver, or an older version of the program.
 * **CUDA error 222 (unsupported PTX)**: update the NVIDIA driver.

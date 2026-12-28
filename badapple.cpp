@@ -638,8 +638,40 @@ bool process_after_split(const vector<ipoint> origpixels, int s, bool can_cut) {
   return true;
   }
 
-void remove_line(ipoint a, ipoint b, int s) {
+// Cuts similar to the ones in the previous frame are preferred, so that they do not flicker: they are considered to be better
+// by this factor, so an existing cut remains even if it is a bit too bad to be created. 1 = choose the cuts in every frame
+// separately
+ld badapple_cut_memory = 2;
+
+// the cuts in the previous frame, and in the current one; 'deep' ones were necessary because of the precision
+struct cut_line { ipoint a, b; int s, deep, used; };
+vector<cut_line> last_lines, next_lines;
+
+// How much the cut from a to b is similar to one of the previous ones, from 0 (none) to 1 (the same). Each of them can be
+// followed by one cut only, otherwise we would get more and more parallel cuts; use = true if we are making this one.
+ld similar_to_last(ipoint a, ipoint b, int s, bool only_deep = false, bool use = false) {
+  ld best = 0;
+  cut_line *which = nullptr;
+  if(badapple_cut_memory <= 1) return best;
+  // the ends can move by this in one frame
+  const ld move = 8 * size_factor();
+  auto dist = [] (ipoint p, ipoint q) { return sqrt(ld(sqdist(p, q))); };
+  for(auto& l: last_lines) if(l.s == s && !l.used && (l.deep || !only_deep)) {
+    ld limit = move + dist(l.a, l.b) / 4;
+    if(abs(l.a.x + l.b.x - a.x - b.x) > 2 * limit) continue;
+    ld d = min(max(dist(a, l.a), dist(b, l.b)), max(dist(a, l.b), dist(b, l.a)));
+    if(1 - d / limit > best) best = 1 - d / limit, which = &l;
+    }
+  if(use && which) which->used = true;
+  return best;
+  }
+
+ld memory_factor(ld similarity) { return 1 + (badapple_cut_memory - 1) * similarity; }
+
+void remove_line(ipoint a, ipoint b, int s, bool deep = false) {
   printf("removing line from %d,%d to %d,%d\n", a.x, a.y, b.x, b.y);
+  similar_to_last(a, b, s, false, true);
+  next_lines.push_back({a, b, s, deep, false});
   which_side[sideno] = !s;
   int csideno = which_side.size();
   which_side.push_back(s);
@@ -666,15 +698,20 @@ void remove_holes(const vector<ipoint>& origpixels, const vector<pair<ipoint, in
   if(closest.empty()) closest.resize2(SX, SY);
   for(auto p: origpixels) closest[p] = -1;
   
-  struct connection { long long dist; int a, b; };
+  struct connection { ld dist; int a, b; };
   std::map<pair<int, int>, connection> connections;
   auto connect = [&] (int a, int b) {
     int ca = sources[a].component, cb = sources[b].component;
     if(ca == cb) return;
     if(ca > cb) std::swap(ca, cb), std::swap(a, b);
-    connection c{sqdist(sources[a].p, sources[b].p), a, b};
-    auto it = connections.emplace(make_pair(ca, cb), c);
-    if(!it.second && c.dist < it.first->second.dist) it.first->second = c;
+    connection c{ld(sqdist(sources[a].p, sources[b].p)), a, b};
+    auto it = connections.find({ca, cb});
+    // do not check the ones which cannot be the best anyway
+    if(it != connections.end() && c.dist >= it->second.dist * badapple_cut_memory * badapple_cut_memory) return;
+    ld factor = memory_factor(similar_to_last(sources[a].p, sources[b].p, s));
+    c.dist /= factor * factor;
+    if(it == connections.end()) connections.emplace(make_pair(ca, cb), c);
+    else if(c.dist < it->second.dist) it->second = c;
     };
 
   vector<ipoint> queue;
@@ -893,6 +930,10 @@ void split_and_process(const vector<ipoint>& origpixels, int s) {
   // find the best cut
   ld bestval = HUGE_VAL;
   ipoint cl1, cl2;
+  // the best cut again, but preferring the previous ones; it is made if the value is less than 1
+  ld preferred = HUGE_VAL;
+  ipoint pcl1, pcl2;
+  bool pdeep = false;
 
   // pairs of indices such that we get from one to the other one by going straight, and the distances
   vector<array<int, 3>> facing;
@@ -920,6 +961,20 @@ void split_and_process(const vector<ipoint>& origpixels, int s) {
 
       if(!idist) continue;
       ld val = ld(dist+1) / idist;
+      
+      ld ratio = max<ld>(badapple_cut_ratio, 0);
+      // most cuts are too bad to matter, whatever was in the previous frame
+      if(val * min<ld>(ratio, 20) < badapple_cut_memory) {
+        ld pval = val * ratio / memory_factor(similar_to_last(oxy, xy, s));
+        bool deep = false;
+        // a branch which was too deep is still cut off, even if it is now a bit less deep
+        if(pval >= 1 && val < .05) {
+          ld similarity = similar_to_last(oxy, xy, s, true);
+          if(similarity > 0) deep = true, pval = val * 20 / memory_factor(similarity);
+          }
+        if(pval < preferred) preferred = pval, pcl1 = oxy, pcl2 = xy, pdeep = deep;
+        }
+      
       if(val >= bestval) continue;
 
       bestval = val, cl1 = oxy, cl2 = xy, ii = i, ij = j;
@@ -927,7 +982,7 @@ void split_and_process(const vector<ipoint>& origpixels, int s) {
     printf("indices = %d,%d\n", ii, ij);
     }
 
-  if(bestval * badapple_cut_ratio >= 1) {
+  if(!(preferred < 1)) {
     bool can_cut = bestval * 20 < 1;
     #if CAP_GPU
     if(use_gpu()) {
@@ -938,9 +993,11 @@ void split_and_process(const vector<ipoint>& origpixels, int s) {
     #endif
     if(process_after_split(origpixels, s, can_cut)) return;
     printf("too deep, needs to be cut\n");
+    remove_line(cl1, cl2, s, true);
+    return;
     }
   
-  remove_line(cl1, cl2, s);
+  remove_line(pcl1, pcl2, s, pdeep);
   }
 
 void process_frame() {
@@ -957,6 +1014,8 @@ void process_frame() {
   
   which_side = {2};
   cutting_rounds = 0;
+  last_lines = std::move(next_lines);
+  next_lines.clear();
   
   sideno = 0;
   
@@ -1352,16 +1411,18 @@ void cut_deep_branches(const gpu_region& g, const vector<pair<ld, int>>& too_dee
       auto inside = [&] (int k) { return k >= i && k < j; };
       if(inside(e0) != inside(e1) || inside(at) == inside(e0)) continue;
       ld val = ld(f[2] + 1) / (inside(at) ? j - i : os - (j - i));
+      if(val >= bestval * badapple_cut_memory) continue;
+      val /= memory_factor(similar_to_last(g.outer[f[0]].first, g.outer[f[1]].first, g.s));
       if(val < bestval) bestval = val, from = f[0], to = f[1];
       }
     if(from < 0) continue;
-    remove_line(g.outer[from].first, g.outer[to].first, g.s);
+    remove_line(g.outer[from].first, g.outer[to].first, g.s, true);
     cuts++;
     int i = min(from, to), j = max(from, to);
     bool side = at >= i && at < j;
     for(int k=0; k<os; k++) if((k >= i && k < j) == side) removed[k] = true;
     }
-  if(!cuts) remove_line(g.cl1, g.cl2, g.s);
+  if(!cuts) remove_line(g.cl1, g.cl2, g.s, true);
   }
 
 // remove these regions from the system
@@ -1635,6 +1696,14 @@ string shell_quote(const string& s) {
 // Save or load the locations in the last frame, which the next one should be aligned to. This way, the
 // animation can be rendered in parts, and there is no jump between them.
 
+template<class T> void transfer_list(vector<T>& v, FILE *f, bool save) {
+  int qty = v.size();
+  if((save ? fwrite(&qty, sizeof(qty), 1, f) : fread(&qty, sizeof(qty), 1, f)) != 1) die("could not transfer the state");
+  v.resize(qty);
+  for(auto& c: v)
+    if((save ? fwrite(&c, sizeof(c), 1, f) : fread(&c, sizeof(c), 1, f)) != 1) die("could not transfer the state");
+  }
+
 template<class T> void transfer_rows(vector2<T>& v, FILE *f, bool save) {
   for(auto& row: v) {
     auto qty = save ? fwrite(row.data(), sizeof(T), row.size(), f) : fread(row.data(), sizeof(T), row.size(), f);
@@ -1649,18 +1718,17 @@ void transfer_state(const string& fname, bool save) {
   #if CAP_GPU
   on_gpu = use_gpu();
   #endif
-  int header[3] = {SX, SY, on_gpu}, expected[3] = {SX, SY, on_gpu};
+  // the last one also tells the version of this format
+  int header[3] = {SX, SY, on_gpu + 2}, expected[3] = {SX, SY, on_gpu + 2};
   if(save) fwrite(header, sizeof(header), 1, f);
   else if(fread(header, sizeof(header), 1, f) != 1 || !std::equal(header, header+3, expected))
-    die("this state is for other settings: " + fname);
+    die("this state is for other settings, or from another version: " + fname);
+  // the ones of the last frame; process_frame makes them the previous ones
+  transfer_list(next_lines, f, save);
   #if CAP_GPU
   if(on_gpu) {
     transfer_rows(last_lattice, f, save);
-    int qty = last_cuts.size();
-    if((save ? fwrite(&qty, sizeof(qty), 1, f) : fread(&qty, sizeof(qty), 1, f)) != 1) die("could not transfer the state");
-    last_cuts.resize(qty);
-    for(auto& c: last_cuts)
-      if((save ? fwrite(&c, sizeof(c), 1, f) : fread(&c, sizeof(c), 1, f)) != 1) die("could not transfer the state");
+    transfer_list(last_cuts, f, save);
     }
   else
   #endif

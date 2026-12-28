@@ -1859,6 +1859,9 @@ int main(int argc, char **argv) {
     else if(s == "-badapple-cut-ratio") {
       badapple_cut_ratio = atof(next_arg());
       }
+    else if(s == "-badapple-cut-memory") {
+      badapple_cut_memory = atof(next_arg());
+      }
     else if(s == "-badapple-soft-cut-ratio") {
       badapple_soft_ratio = atof(next_arg());
       }
