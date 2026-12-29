@@ -111,7 +111,7 @@ Here `pad` adds the side bars back. The log contains the time taken by each stag
 
 Frames differ a lot, so the time per frame should be estimated using a few places in the video. As an example, 20 frames
 of a 2880x2160 picture took 1.15 seconds each on an RTX 4060: 0.90 for solving the equations, 0.10 for drawing, 0.08 for
-aligning, and 0.07 for the rest. At this speed, a video with 13,144 frames takes a bit more than 4 hours.
+aligning, and 0.07 for the rest. The whole video, with 13,144 frames, took about 4 hours.
 
 While the GPU is working, the CPU prepares the next frame and writes the previous one; the time this takes is in the
 lines `in the background`, and it matters only if the first line shows a long time in "waiting for the frame" or
