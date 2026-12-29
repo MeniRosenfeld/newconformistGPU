@@ -1,0 +1,6 @@
+nconf
+nconf-cholmod
+nconf-opencl
+nconf-cuda
+nconf-debug
+__pycache__

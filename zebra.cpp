@@ -23,6 +23,50 @@ vector<transmatrix> zebra_matrices = {
 
 ld zebra_period = 2.898149445355172;
 
+// The matrices above are given only up to about 1e-15, and points in distance d are moved exp(d) times
+// more than that. They are symmetries of the {7,3} tiling with a heptagon in the center, so we can find
+// them there, and compute them again as precisely as possible.
+
+int sharpen_zebra() {
+  const ld pi = acos(ld(-1));
+  // distance between the centers of adjacent heptagons
+  const ld step = 2 * acosh(cos(pi/3) / sin(pi/7));
+  
+  vector<transmatrix> generators;
+  for(int k=0; k<7; k++) generators.push_back(mul(spin(2*pi*k/7), mul(xpush(step), spin(pi))));
+  
+  auto distance = [] (const transmatrix& A, const transmatrix& B, bool only_center) {
+    ld res = 0;
+    for(int i=0; i<9; i++) if(!only_center || i%3 == 2) res = std::max(res, std::abs(A[i] - B[i]));
+    return res;
+    };
+  
+  ld limit = 0;
+  for(auto& Z: zebra_matrices) limit = std::max(limit, Z[8] + 1);
+  
+  vector<transmatrix> centers = { spin(0) };
+  for(int i=0; i<isize(centers); i++) for(auto& G: generators) {
+    auto T = mul(centers[i], G);
+    if(T[8] > limit) continue;
+    bool known = false;
+    for(auto& C: centers) if(distance(C, T, true) < 1e-6) { known = true; break; }
+    if(!known) centers.push_back(T);
+    }
+
+  int found = 0;
+  for(auto& Z: zebra_matrices) {
+    auto old = Z;
+    for(auto& C: centers) if(distance(C, old, true) < 1e-6)
+    for(int k=0; k<7; k++) {
+      auto T = mul(C, spin(2*pi*k/7));
+      if(distance(T, old, false) < 1e-6) Z = T, found++;
+      }
+    }
+  return found;
+  }
+
+int zebra_sharpened = sharpen_zebra();
+
 vector<transmatrix> matrices_46 = {
   transmatrix{ -12.500000000000011,  -2.598076211353316,  12.727922061357866,   2.598076211353318,  -0.500000000000000,  -2.449489742783180, -12.727922061357866,  -2.449489742783178,  13.000000000000012,},
   transmatrix{  -4.999999999999964,   6.928203230275545,   8.485281374238578,  -6.928203230275472,   7.000000000000048,   9.797958971132720,  -8.485281374238518,   9.797958971132772,  13.000000000000012,},

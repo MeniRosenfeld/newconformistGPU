@@ -11,8 +11,10 @@ pair<ld, ld> unband(cpoint& c, sideinfo& si, ld shift) {
   y *= 2; y -= 1; // -1 .. 1
   x *= 2; x /= si.cscale[0];
 
-  y *= M_PI / 2;
-  x *= M_PI / 2;
+  // M_PI is only a double, which matters for y close to the boundary
+  static const ld pi = acos(ld(-1));
+  y *= pi / 2;
+  x *= pi / 2;
 
   y = -2 * atanh(tan(y/2));
   
@@ -22,6 +24,34 @@ pair<ld, ld> unband(cpoint& c, sideinfo& si, ld shift) {
 hyperpoint equirectangular(ld x, ld y) {
   return { sinh(x) * cosh(y), sinh(y), cosh(y) * cosh(x)};
   }    
+
+// Minkowski coordinates of points in distance d are of order exp(d), so when such a point is moved
+// back close to the center, we get an error of order exp(2d) times the machine precision. Thus, for
+// points which are farther than this, we go there in shorter steps, using the periods after each of
+// them; the error is then only of order exp(d).
+const ld far_limit = 10;
+const ld far_step = 5;
+
+// apply M to equirectangular(x, y), up to periods
+hyperpoint far_equirectangular(transmatrix M, ld x, ld y, const vector<transmatrix>& periods) {
+  auto go = [&] (const transmatrix& T) {
+    M = mul(M, T);
+    fixmatrix(M);
+    M = reperiod(M, periods);
+    };
+  while(abs(x) > far_step) {
+    ld step = x > 0 ? far_step : -far_step;
+    go(xpush(step)); x -= step;
+    }
+  // an error here is different for every point, and it grows later, so this has to be computed in the
+  // full precision (without std::, we would get the versions for doubles)
+  go({std::cosh(x), 0, std::sinh(x), 0, 1, 0, std::sinh(x), 0, std::cosh(x)});
+  while(abs(y) > far_step) {
+    ld step = y > 0 ? far_step : -far_step;
+    go(ypush(step)); y -= step;
+    }
+  return mul(M, equirectangular(0, y));
+  }
 
 void set_column(transmatrix& M, int id, const hyperpoint& h) { 
   M[id] = h[0];
@@ -209,15 +239,23 @@ cpoint band_to_disk(int px, int py, sideinfo& si, int& tsiid, ld& xval, ld& yval
       while(x < -d/2) x += d;
       }
      
-    p = equirectangular(x, y);
-    
-    if(use_shift) {
-      p = mul(xpush(cshift.px), p);
-      p = mul(ypush(cshift.py), p);
-      p = mul(spin(cshift.ps), p);
+    if(abs(x) + abs(y) > far_limit && !std::isinf(y) && isize(si.period_matrices)) {
+      transmatrix M = spin(cspin);
+      if(use_shift) M = mul(M, mul(spin(cshift.ps), mul(ypush(cshift.py), xpush(cshift.px))));
+      p = far_equirectangular(M, x, y, si.period_matrices);
       }
+    
+    else {
+      p = equirectangular(x, y);
+    
+      if(use_shift) {
+        p = mul(xpush(cshift.px), p);
+        p = mul(ypush(cshift.py), p);
+        p = mul(spin(cshift.ps), p);
+        }
 
-    p = mul(spin(cspin), p);
+      p = mul(spin(cspin), p);
+      }
     
     p = reperiod(p, si.period_matrices);
     yval = y;

@@ -15,6 +15,9 @@
     along with this program.  If not, see <http://www.gnu.org/licenses/>.
 */
 
+// Modified in 2026: other solvers, GPU support, more precision, and new options. See CHANGES.md for the list of
+// differences from the original version.
+
 #ifndef CAP_GD
 #define CAP_GD 1
 #endif
@@ -26,6 +29,22 @@
 #ifndef CAP_BMP
 #define CAP_BMP (CAP_GD | CAP_DRAW)
 #endif
+
+// use CHOLMOD (from SuiteSparse) to solve the equations
+#ifndef CAP_CHOLMOD
+#define CAP_CHOLMOD 0
+#endif
+
+// use the GPU, with one of these
+#ifndef CAP_OPENCL
+#define CAP_OPENCL 0
+#endif
+
+#ifndef CAP_CUDA
+#define CAP_CUDA 0
+#endif
+
+#define CAP_GPU (CAP_OPENCL || CAP_CUDA)
 
 #include "graph2.h"
 #include <unistd.h>
@@ -646,6 +665,12 @@ array<ipoint, 4> find_neighbors(pointmap& ptmap, ipoint xy) {
 
 bool pretty_borders = false;
 
+// The equations for X work as if the boundary was at the edge of the last inner pixel, while the ones
+// for Y have the boundary values in the centers of the outer pixels. So, for Y, a limb of width w looks
+// like it had width w+1, and the image is more and more distorted as we go deeper into it. If this is
+// set, the boundary for Y is at the edges of pixels too.
+bool edge_boundary = false;
+
 vector<ipoint> allpoints;
 
 void build_equations(pointmap& ptmap, int i, bool fast) {
@@ -677,22 +702,29 @@ void build_equations(pointmap& ptmap, int i, bool fast) {
       for(auto np: nei) {
         auto& p2 = ptmap[np];
         if(p2.type == ptype::left_inf) p.bonus += 0;
-        else if(p2.type == ptype::right_inf) p.bonus += 1./xp;
+        else if(p2.type == ptype::right_inf) p.bonus += ld(1)/xp;
         else if(pretty_borders ? inner_border(p2.type) : inner(p2.type)) {
-          p.eqs.emplace_back(&p2, 1./xp);
-          if(p.type == ptype::inside_left_up && p2.type == ptype::inside_left_down) p.bonus += 1./xp;
-          if(p.type == ptype::inside_left_down && p2.type == ptype::inside_left_up) p.bonus -= 1./xp;
+          p.eqs.emplace_back(&p2, ld(1)/xp);
+          if(p.type == ptype::inside_left_up && p2.type == ptype::inside_left_down) p.bonus += ld(1)/xp;
+          if(p.type == ptype::inside_left_down && p2.type == ptype::inside_left_up) p.bonus -= ld(1)/xp;
           }
         }
       }
     if(i == 1) {
+      // the edge is twice as close as the center of the neighbor
+      int bw = edge_boundary ? 2 : 1;
+      int yp = 0;
+      for(auto np: nei) {
+        auto t = ptmap[np].type;
+        yp += (t == ptype::top || t == ptype::bottom || infinitary(t)) ? bw : 1;
+        }
       for(auto np: nei) {
         auto& p2 = ptmap[np];
         if(p2.type == ptype::top) p.bonus += 0; 
-        else if(p2.type == ptype::bottom) p.bonus += 1./4; 
-        else if(infinitary(p2.type)) p.bonus += 1./8;
+        else if(p2.type == ptype::bottom) p.bonus += ld(bw)/yp;
+        else if(infinitary(p2.type)) p.bonus += ld(bw)/(2*yp);
         else {
-          p.eqs.emplace_back(&p2, 1./4);
+          p.eqs.emplace_back(&p2, ld(1)/yp);
           }
         }
       }
@@ -769,8 +801,39 @@ void retrieve(pointmap& ptmap, int i) {
   }
 
 int draw_each = 100;
+}
+
+#include "solver.cpp"
+#include "multigrid.cpp"
+#if CAP_GPU
+#include "gpu.cpp"
+#endif
+
+namespace nconf {
 
 void computemap(pointmap& ptmap) {
+
+  // the sparse solvers do not support pretty_borders
+  if(solver == solver_type::multigrid && !pretty_borders) {
+    multigrid_backend backend;
+    computemap_sparse(ptmap, backend);
+    return;
+    }
+  #if CAP_GPU
+  if(solver == solver_type::gpu && !pretty_borders) {
+    // keep it, to reuse the memory
+    static gpu::backend *backend = new gpu::backend;
+    computemap_sparse(ptmap, *backend);
+    return;
+    }
+  #endif
+  #if CAP_CHOLMOD
+  if(solver == solver_type::cholmod && !pretty_borders) {
+    cholmod_backend backend;
+    computemap_sparse(ptmap, backend);
+    return;
+    }
+  #endif
 
   string t = title;
 
@@ -1425,8 +1488,9 @@ bool measure(sideinfo& si) {
     for(int i: {0,1}) cscs[i].push_back(c[i]);
     }
   
-  for(int i: {0,1}) sort(cscs[i].begin(), cscs[i].end());  
   int q = size(cscs[0]);
+  // we only need the medians
+  for(int i: {0,1}) std::nth_element(cscs[i].begin(), cscs[i].begin() + q/2, cscs[i].end());
   
   printf("point counts: %d/%d/%d\n", q, valid, total);
   if(!q) return false;
@@ -1434,18 +1498,13 @@ bool measure(sideinfo& si) {
   
   si.cscale = { cscs[0][q/2], cscs[1][q/2] };
   
-  /* for(int i=0; i<=16; i++) {
-    int id = (q * i - 1) / 16;
-    printf("[%2d] %Lf %Lf\n", i, cscs[0][id], cscs[1][id]);
-    } */
-
   printf("conformity: %Lf %Lf (%d points)\n", si.cscale[0], si.cscale[1], q);
   if(abs(si.cscale[0]) < 1e-6) return false;
   
   vector<ld> xes;
   for(int y=0; y<SY; y++)
   for(int x=0; x<SX; x++) if(gpts[y][x].side == sii) if(inner(gpts[y][x].type)) xes.push_back(gpts[y][x].x[0]);
-  sort(xes.begin(), xes.end());
+  std::nth_element(xes.begin(), xes.begin() + size(xes) / 2, xes.end());
   si.xcenter = xes[size(xes) / 2] + si.animshift;
   printf("xcenter: %Lf\n", si.xcenter);
 
@@ -1553,6 +1612,7 @@ void export_cheetah(int cnt, const string& fname) {
 }
 
 #include "automapper.cpp"
+#include "regions.cpp"
 #include "badapple.cpp"
 
 int main(int argc, char **argv) {
@@ -1607,6 +1667,12 @@ int main(int argc, char **argv) {
     else if(s == "-q") draw_progress = false, text_progress = false;
     else if(s == "-qt") text_progress = false;
     else if(s == "-qd") draw_progress = false;
+    else if(s == "-edge-boundary") edge_boundary = true;
+    else if(s == "-solver") set_solver(next_arg());
+    #if CAP_GPU
+    else if(s == "-gpu-device") gpu::device_id = atoi(next_arg());
+    else if(s == "-gpu-profile") gpu::profile = true;
+    #endif
     else if(s == "-cm") computemap(pts);
     else if(s == "-sm") savemap(next_arg());
     else if(s == "-sma") save_all_maps(next_arg());
@@ -1778,6 +1844,42 @@ int main(int argc, char **argv) {
       }
     else if(s == "-draw-each") {
       draw_each = atoi(next_arg());
+      }
+    else if(s == "-badapple-in") {
+      badapple_input = next_arg();
+      orig_sx = atoi(next_arg());
+      orig_sy = atoi(next_arg());
+      badapple_fps = next_arg();
+      }
+    else if(s == "-badapple-cut") {
+      badapple_cut = atoi(next_arg());
+      }
+    else if(s == "-badapple-cut-ratio") {
+      badapple_cut_ratio = atof(next_arg());
+      }
+    else if(s == "-badapple-cut-exponent") {
+      badapple_cut_exponent = atof(next_arg());
+      }
+    else if(s == "-badapple-cut-memory") {
+      badapple_cut_memory = atof(next_arg());
+      }
+    else if(s == "-badapple-soft-cut-ratio") {
+      badapple_soft_ratio = atof(next_arg());
+      }
+    else if(s == "-badapple-min-speck") {
+      badapple_min_speck = atoi(next_arg());
+      }
+    else if(s == "-badapple-nopng") badapple_png = false;
+    else if(s == "-badapple-encode") badapple_encode = next_arg();
+    else if(s == "-badapple-progress") {
+      progress_interval = atoi(next_arg());
+      progress_end = atoi(next_arg());
+      stuck_limit = atoi(next_arg());
+      }
+    else if(s == "-badapple-load-state") badapple_load = next_arg();
+    else if(s == "-badapple-save-state") badapple_save = next_arg();
+    else if(s == "-badapple-min-region") {
+      badapple_min_region = atoi(next_arg());
       }
     else if(s == "-badapple-scale") {
       badapple_scale = atof(next_arg());

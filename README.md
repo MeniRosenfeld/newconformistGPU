@@ -1,4 +1,9 @@
 # newconformist
+
+> **This is a fork.** Newconformist was created by Zeno Rogue; the original project is [here](https://github.com/zenorogue/newconformist). This version adds
+> faster solvers, optional GPU support, and a Bad Apple maker which works with videos of any size. See [Additions in this fork](#additions-in-this-fork); everything else below is the
+> original description.
+
 Conformally map the hyperbolic plane to arbitrary shapes. See [our Bridges 2019 paper](https://archive.bridgesmathart.org/2019/bridges2019-91.html) for a full exposition.
 See also [our interactive Web-based explorable explanation](http://www.roguetemple.com/z/sims/nconf/) to understand the core ideas better.
 
@@ -11,6 +16,24 @@ See also [our interactive Web-based explorable explanation](http://www.roguetemp
 [(twitter link)](https://twitter.com/ZenoRogue/status/998967789510643712) [(animated version on YouTube)](https://www.youtube.com/watch?v=vxF8lwa0z3I)
 
 ![forked shape](http://roguetemple.com/z/newconformist/triskele-textured.png)
+
+# Additions in this fork
+
+This is the only section of this file which is not a part of the original project. All the original options, map files and the normal build (`make nconf`) still work.
+
+| Document | Contents |
+|---|---|
+| [docs/bad-apple.md](docs/bad-apple.md) | making a hyperbolic version of Bad Apple, or of any other black and white video: a guide, and all the options |
+| [docs/solvers.md](docs/solvers.md) | computing the mappings faster, also of still images: multigrid, CHOLMOD, and the GPU (OpenCL or CUDA) |
+| [CHANGES.md](CHANGES.md) | what exactly is different than in the original, for its author and other developers |
+
+In short:
+
+* `-solver multigrid` computes the mappings much faster than Gaussian elimination, without any new dependencies.
+* `make nconf-opencl` or `make nconf-cuda`, and then `-solver gpu`, uses the GPU. This is optional, and the normal build does not need it.
+* `-edge-boundary` reduces the distortion in long narrow branches, and images far from the main path are more precise.
+* The Bad Apple maker accepts videos of any size, frame rate and length; the cuts flicker less, and there are options to choose how many of them to make.
+* `make-tiling.py` creates patterns with regular hexagons and heptagons.
 
 # Quick References
 

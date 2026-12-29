@@ -2,11 +2,31 @@
 #  // zebra: 6*fivecells
 #  // reptiles: 3*fivecells
 
-nconf: nconf.cpp mat.cpp zebra.cpp triangle.cpp btd.cpp spiral.cpp automapper.cpp quincunx.cpp
-	g++ nconf.cpp -o nconf -lgd -lSDL -O3 -std=c++1z -Wall -Wextra
+SOURCES = nconf.cpp mat.cpp zebra.cpp triangle.cpp btd.cpp spiral.cpp automapper.cpp quincunx.cpp \
+  regions.cpp badapple.cpp solver.cpp multigrid.cpp gpu.cpp gpu_kernels.cpp graph2.h
 
-nconf-debug: nconf.cpp mat.cpp zebra.cpp triangle.cpp btd.cpp spiral.cpp automapper.cpp quincunx.cpp
-	g++ nconf.cpp -o nconf-debug -lgd -lSDL -g -std=c++1z
+nconf: $(SOURCES)
+	g++ nconf.cpp -o nconf -lgd -lSDL -O3 -pthread -std=c++1z -Wall -Wextra
+
+# with another fast solver, needs CHOLMOD (libsuitesparse-dev in Debian/Ubuntu)
+nconf-cholmod: $(SOURCES)
+	g++ nconf.cpp -o nconf-cholmod -DCAP_CHOLMOD=1 -lgd -lSDL -lcholmod -O3 -pthread -std=c++1z -Wall -Wextra
+
+nconf-debug: $(SOURCES)
+	g++ nconf.cpp -o nconf-debug -lgd -lSDL -g -pthread -std=c++1z
+
+# using the GPU, via OpenCL (ocl-icd-opencl-dev in Debian/Ubuntu)
+nconf-opencl: $(SOURCES)
+	g++ nconf.cpp -o nconf-opencl -DCAP_OPENCL=1 -lgd -lSDL -lOpenCL -O3 -pthread -std=c++1z -Wall -Wextra
+
+# using the GPU, via CUDA (CUDA Toolkit; works in WSL2 too)
+CUDA_PATH ?= /usr/local/cuda
+CUDA_FLAGS = -I$(CUDA_PATH)/include -I$(CUDA_PATH)/targets/x86_64-linux/include \
+  -L$(CUDA_PATH)/lib64 -L$(CUDA_PATH)/lib64/stubs -L$(CUDA_PATH)/lib -L$(CUDA_PATH)/lib/stubs \
+  -Wl,-rpath,$(CUDA_PATH)/lib64,-rpath,$(CUDA_PATH)/lib
+
+nconf-cuda: $(SOURCES)
+	g++ nconf.cpp -o nconf-cuda -DCAP_CUDA=1 $(CUDA_FLAGS) -lgd -lSDL -lcuda -lnvrtc -O3 -pthread -std=c++1z -Wall -Wextra
 
 elegant-cat-outside.map: nconf
 	./nconf -mim elegant-cat2.png -cbo 17 335 -cm -sm elegant-cat-outside.map
