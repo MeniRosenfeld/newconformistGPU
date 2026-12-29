@@ -32,7 +32,7 @@ In short:
 * `-solver multigrid` computes the mappings much faster than Gaussian elimination, without any new dependencies.
 * `make nconf-opencl` or `make nconf-cuda`, and then `-solver gpu`, uses the GPU. This is optional, and the normal build does not need it.
 * `-edge-boundary` reduces the distortion in long narrow branches, and images far from the main path are more precise.
-* The Bad Apple maker accepts videos of any size, frame rate and length, and can avoid visible cuts without the image jumping between frames.
+* The Bad Apple maker accepts videos of any size, frame rate and length; the cuts flicker less, and there are options to choose how many of them to make.
 * `make-tiling.py` creates patterns with regular hexagons and heptagons.
 
 # Quick References

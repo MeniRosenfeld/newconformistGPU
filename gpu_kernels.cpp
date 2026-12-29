@@ -1,7 +1,9 @@
 // The code executed on the GPU. This is included in gpu.cpp as a string, and compiled when the
 // program is run, as either OpenCL C or CUDA C++; the macros below hide the differences.
 // (not a part of the original newconformist; see CHANGES.md)
-// Every kernel is executed for k = 0..n-1, where n is its first parameter.
+//
+// Every kernel is executed for k = 0..n-1, where n is its first parameter. The types of the other ones have to
+// match the arguments given to 'run' in gpu.cpp exactly.
 R"KERNELS(
 #ifdef USE_CUDA
 #define KERNEL extern "C" __global__ void
@@ -77,7 +79,7 @@ KERNEL set_boundary(int n, GLOBAL const int *boundary, GLOBAL const int *ids, GL
   }
 
 // bw is the weight of the boundary; extra is what remains in diag after subtracting the number of neighbors
-KERNEL make_equations(int n, float bw, GLOBAL const int *nei, GLOBAL float *xdiag, GLOBAL float *ydiag, 
+KERNEL make_equations(int n, float bw, GLOBAL const int *nei, GLOBAL float *xdiag, GLOBAL float *ydiag,
   GLOBAL double *xrhs, GLOBAL double *yrhs, GLOBAL float *xextra, GLOBAL float *yextra) {
   START
   float dx = 0, dy = 0, bx = 0, by = 0;
@@ -133,7 +135,8 @@ KERNEL coarse_roots(int n, int W, int finest, GLOBAL const uint *at, GLOBAL cons
   root[k] = best;
   }
 
-// To number something consecutively, count it in groups of this size, then the CPU adds up the results.
+// To number something consecutively, count it in groups of this size (the same as in gpu.cpp), then the CPU adds up
+// the results.
 #define GROUP 256
 #define GROUP_LOOP(i, N) for(int i=k*GROUP; i<(k+1)*GROUP && i<N; i++)
 
@@ -144,7 +147,7 @@ KERNEL count_roots(int n, int N, GLOBAL const int *root, GLOBAL int *counts) {
   counts[k] = res;
   }
 
-KERNEL number_roots(int n, int N, GLOBAL const int *root, GLOBAL const int *starts, GLOBAL const uint *at, 
+KERNEL number_roots(int n, int N, GLOBAL const int *root, GLOBAL const int *starts, GLOBAL const uint *at,
   GLOBAL int *parent, GLOBAL uint *coarse_at) {
   START
   int c = starts[k];
@@ -226,7 +229,7 @@ KERNEL connect_coarse(int n, int W, int finest, GLOBAL const int *nei, GLOBAL co
   for(; qty<CW; qty++) cn[qty] = -1, cw[qty] = 0;
   }
 
-KERNEL coarse_extra(int n, GLOBAL const int *child_start, GLOBAL const int *child, 
+KERNEL coarse_extra(int n, GLOBAL const int *child_start, GLOBAL const int *child,
   GLOBAL const float *xfine, GLOBAL const float *yfine, GLOBAL float *xcoarse, GLOBAL float *ycoarse) {
   START
   float x = 0, y = 0;
@@ -235,7 +238,7 @@ KERNEL coarse_extra(int n, GLOBAL const int *child_start, GLOBAL const int *chil
   ycoarse[k] = y / 2;
   }
 
-KERNEL inverse_diagonal(int n, int W, int finest, GLOBAL const int *nei, GLOBAL const float *weight, 
+KERNEL inverse_diagonal(int n, int W, int finest, GLOBAL const int *nei, GLOBAL const float *weight,
   GLOBAL const float *extra, GLOBAL float *inv) {
   START
   float d = extra[k];
@@ -248,9 +251,9 @@ KERNEL inverse_diagonal(int n, int W, int finest, GLOBAL const int *nei, GLOBAL 
   }
 
 // Almost all the points are far from the boundary, and have 4 neighbors, which all have the weight of 1. The memory is the
-// bottleneck, so the equations of such points are given by a single number: the neighbors are k+1, k-(link>>16), k-1, 
+// bottleneck, so the equations of such points are given by a single number: the neighbors are k+1, k-(link>>16), k-1,
 // and k+(link&65535). For the other points, link is 0, and we have to look at the other arrays.
-KERNEL make_links(int n, int W, int finest, GLOBAL const int *nei, GLOBAL const float *weight, 
+KERNEL make_links(int n, int W, int finest, GLOBAL const int *nei, GLOBAL const float *weight,
   GLOBAL const float *xextra, GLOBAL const float *yextra, GLOBAL uint *links) {
   START
   int qty = 0, right = 0, left = 0, up = 0, down = 0;
@@ -278,7 +281,7 @@ KERNEL make_links(int n, int W, int finest, GLOBAL const int *nei, GLOBAL const 
   GLOBAL const float *extra, GLOBAL const float *inv
 #define GRID W, finest, links, nei, weight, extra, inv
 
-// The residual in k, where VALUE(k) is the current solution. There are several versions because the solution might be 
+// The residual in k, where VALUE(k) is the current solution. There are several versions because the solution might be
 // computed when it is needed, instead of storing it.
 #define RESIDUAL(VALUE) \
   float xk = VALUE(k), s = b[k]; \
@@ -306,21 +309,22 @@ FN float residual_of(int k, GRID_PARAMS, GLOBAL const float *b, GLOBAL const flo
   RESIDUAL(STORED)
   }
 
-// after one step from zero
+// after one step of smoothing from zero
 FN float residual_of_first(int k, GRID_PARAMS, GLOBAL const float *b, float ra) {
   #define AFTER_FIRST(i) (ra * b[i] * inverse_at(i, links, inv))
   RESIDUAL(AFTER_FIRST)
   }
 
 // after adding the correction from the coarser grid
-FN float residual_of_corrected(int k, GRID_PARAMS, GLOBAL const float *b, GLOBAL const float *x, 
+FN float residual_of_corrected(int k, GRID_PARAMS, GLOBAL const float *b, GLOBAL const float *x,
   GLOBAL const int *parent, GLOBAL const float *coarse) {
   #define CORRECTED(i) (x[i] + coarse[parent[i]])
   RESIDUAL(CORRECTED)
   }
 
 // the first two steps of smoothing, starting from zero
-KERNEL smooth_start(int n, GRID_PARAMS, GLOBAL const float *b, GLOBAL float *d, GLOBAL float *xout, float ra0, float da, float ra) {
+KERNEL smooth_start(int n, GRID_PARAMS, GLOBAL const float *b, GLOBAL float *d, GLOBAL float *xout,
+  float ra0, float da, float ra) {
   START
   float ik = inverse_at(k, links, inv), x0 = ra0 * b[k] * ik;
   float dk = ra * residual_of_first(k, GRID, b, ra0) * ik + da * x0;
@@ -338,7 +342,7 @@ KERNEL smooth_corrected(int n, GRID_PARAMS, GLOBAL const float *b, GLOBAL float 
   }
 
 // the next steps; d is not needed after the last one
-KERNEL smooth(int n, GRID_PARAMS, GLOBAL const float *b, GLOBAL float *d, GLOBAL const float *x, GLOBAL float *xout, 
+KERNEL smooth(int n, GRID_PARAMS, GLOBAL const float *b, GLOBAL float *d, GLOBAL const float *x, GLOBAL float *xout,
   float da, float ra, int last) {
   START
   float dk = ra * residual_of(k, GRID, b, x) * inverse_at(k, links, inv) + da * d[k];
@@ -347,7 +351,7 @@ KERNEL smooth(int n, GRID_PARAMS, GLOBAL const float *b, GLOBAL float *d, GLOBAL
   }
 
 // the residual, summed over the children; the parameters are those of the finer grid
-KERNEL restrict_residual(int n, GRID_PARAMS, GLOBAL const float *b, GLOBAL const float *x, 
+KERNEL restrict_residual(int n, GRID_PARAMS, GLOBAL const float *b, GLOBAL const float *x,
   GLOBAL const int *child_start, GLOBAL const int *child, GLOBAL float *coarse_b) {
   START
   float s = 0;
@@ -360,8 +364,8 @@ KERNEL restrict_residual(int n, GRID_PARAMS, GLOBAL const float *b, GLOBAL const
 #define ALL_POINTS(i) for(int i=k; i<N; i+=n)
 
 // the last step of smoothing, and the scalar product of b and the result
-KERNEL smooth_last(int n, int N, GRID_PARAMS, GLOBAL const float *b, GLOBAL const float *d, GLOBAL const float *x, GLOBAL float *xout, 
-  float da, float ra, GLOBAL double *res) {
+KERNEL smooth_last(int n, int N, GRID_PARAMS, GLOBAL const float *b, GLOBAL const float *d, GLOBAL const float *x,
+  GLOBAL float *xout, float da, float ra, GLOBAL double *res) {
   START
   double s = 0;
   ALL_POINTS(i) {
@@ -378,7 +382,7 @@ KERNEL cg_rhs(int n, GLOBAL const double *r, GLOBAL float *b, double scale) {
   }
 
 // the new direction pout, q = the matrix times pout, and their scalar product
-KERNEL cg_direction(int n, int N, GLOBAL const uint *links, GLOBAL const int *nei, GLOBAL const float *diag, 
+KERNEL cg_direction(int n, int N, GLOBAL const uint *links, GLOBAL const int *nei, GLOBAL const float *diag,
   GLOBAL const float *z, GLOBAL const double *p, double beta, GLOBAL double *pout, GLOBAL double *q, GLOBAL double *res) {
   START
   #define DIRECTION(i) (beta == 0 ? z[i] : z[i] + beta * p[i])
@@ -405,9 +409,9 @@ KERNEL cg_direction(int n, int N, GLOBAL const uint *links, GLOBAL const int *ne
   }
 
 // update the solution and the residual; also compute its square, and b for the next iteration
-// (the results go to other arrays, because replacing the numbers in the same ones seems to be slower)
-KERNEL cg_step(int n, int N, double alpha, GLOBAL const double *p, GLOBAL const double *q, GLOBAL const double *x, GLOBAL const double *r, 
-  GLOBAL double *xout, GLOBAL double *rout, GLOBAL float *b, double scale, GLOBAL double *res) {
+// (the results go to other arrays, because replacing the numbers in the same ones was almost twice slower)
+KERNEL cg_step(int n, int N, double alpha, GLOBAL const double *p, GLOBAL const double *q,
+  GLOBAL const double *x, GLOBAL const double *r, GLOBAL double *xout, GLOBAL double *rout, GLOBAL float *b, double scale, GLOBAL double *res) {
   START
   double s = 0;
   ALL_POINTS(i) {
@@ -425,30 +429,31 @@ KERNEL clear(int n, GLOBAL double *x) {
   x[k] = 0;
   }
 
-// n partial sums of N products
 KERNEL dot_product(int n, int N, GLOBAL const double *a, GLOBAL const double *b, GLOBAL double *res) {
   START
   double s = 0;
-  for(int i=k; i<N; i+=n) s += a[i] * b[i];
+  ALL_POINTS(i) s += a[i] * b[i];
   res[k] = s;
   }
 
 KERNEL partial_sum(int n, int N, GLOBAL const double *a, GLOBAL double *res) {
   START
   double s = 0;
-  for(int i=k; i<N; i+=n) s += a[i];
+  ALL_POINTS(i) s += a[i];
   res[k] = s;
   }
 
+// the greatest absolute value, instead of the sum
 KERNEL partial_max(int n, int N, GLOBAL const double *a, GLOBAL double *res) {
   START
   double s = 0;
-  for(int i=k; i<N; i+=n) s = fmax(s, fabs(a[i]));
+  ALL_POINTS(i) s = fmax(s, fabs(a[i]));
   res[k] = s;
   }
 
-// the residual of the solution hi+lo
-KERNEL exact_residual(int n, GLOBAL const int *nei, GLOBAL const float *diag, GLOBAL const double *rhs, 
+// --- solutions given as hi+lo ---
+
+KERNEL exact_residual(int n, GLOBAL const int *nei, GLOBAL const float *diag, GLOBAL const double *rhs,
   GLOBAL const double *hi, GLOBAL const double *lo, GLOBAL double *r) {
   START
   // s is the sum of the greater parts, and rest is the sum of everything which is much smaller, including the errors of s
@@ -475,12 +480,13 @@ KERNEL add_correction(int n, GLOBAL const double *dx, GLOBAL double *hi, GLOBAL 
   hi[k] = s.hi; lo[k] = s.lo;
   }
 
+// the values in the given points
 KERNEL gather(int n, GLOBAL const int *index, GLOBAL const double *hi, GLOBAL const double *lo, GLOBAL double *res) {
   START
   res[2*k] = hi[index[k]]; res[2*k+1] = lo[index[k]];
   }
 
-// --- the map ---
+// --- measuring the map ---
 
 // distance of Y from the closer boundary
 FN double boundary_distance(double hi, double lo, int over) {
@@ -506,10 +512,10 @@ FN int is_visible(GLOBAL const int *nei, int i) {
 #define CHUNK_THREADS 64
 #define CHUNK_LOOP(i) for(int i=chunk[k/CHUNK_THREADS]+k%CHUNK_THREADS; i<chunk[k/CHUNK_THREADS+1]; i+=CHUNK_THREADS)
 
-// For every part of a chunk: the sums of squared differences of X and Y, which tell us how
-// X should be scaled, the smallest distance of Y from the boundary in a visible point, and this point. Points close to the boundary, and to
-// the ends of the band (unless this is a ring), are less accurate, so they have smaller weights.
-KERNEL measure_map(int n, GLOBAL const int *chunk, GLOBAL const int *nei, 
+// For every part of a chunk: the sums of squared differences of X and Y, which tell us how X should be scaled, the smallest
+// distance of Y from the boundary in a visible point, and this point. Points close to the boundary, and to the ends of the
+// band (unless this is a ring), are less accurate, so they have smaller weights.
+KERNEL measure_map(int n, GLOBAL const int *chunk, GLOBAL const int *nei,
   GLOBAL const double *xhi, GLOBAL const double *xlo, GLOBAL const double *yhi, GLOBAL const double *ylo, GLOBAL double *res) {
   START
   double sx = 0, sy = 0, closest = 1;
@@ -529,9 +535,9 @@ KERNEL measure_map(int n, GLOBAL const int *chunk, GLOBAL const int *nei,
   res[4*k] = sx; res[4*k+1] = sy; res[4*k+2] = closest; res[4*k+3] = where;
   }
 
-// How much the solution has changed since checked was stored, as distances in the hyperbolic plane: for every part
-// of a chunk, the largest one. The current solution is hi+lo+dx, and it was hi+lo+checked. The points closer than limit to
-// the boundary are not drawn, so they do not matter. For X, the result has to be multiplied by xscale / pi.
+// How much the solution has changed since 'checked' was stored, as distances in the hyperbolic plane: for every part of a
+// chunk, the largest one. The current solution is hi+lo+dx, and it was hi+lo+checked. The points closer than limit to the
+// boundary are not drawn, so they do not matter. For X, the result has to be multiplied by xscale / pi.
 KERNEL measure_change(int n, GLOBAL const int *chunk, int is_y, double limit, GLOBAL const double *yhi, GLOBAL const double *ylo,
   GLOBAL const double *dx, GLOBAL const double *checked, GLOBAL double *res) {
   START
@@ -558,10 +564,12 @@ KERNEL copy_solution(int n, GLOBAL const double *from, GLOBAL double *to) {
   to[k] = from[k];
   }
 
-// Start from the solution of the last frame. mode: 0 = the same, 1 = with the ends exchanged. There are no old numbers in the
-// pixels which were not in any region, so we have to check whether they are right.
-KERNEL seed_solution(int n, int first, int mode, int sx, GLOBAL const uint *at, GLOBAL const int *old_ids, GLOBAL const uint *old_at, int old_n,
-  GLOBAL const double *old, GLOBAL double *hi) {
+// --- starting from the solution of the last frame ---
+
+// mode: 0 = the same, 1 = with the ends exchanged. The numbers in old_ids are undefined in the pixels which were not in any
+// region, so we have to check whether they are right. The result is -1 in such pixels.
+KERNEL seed_solution(int n, int first, int mode, int sx, GLOBAL const uint *at,
+  GLOBAL const int *old_ids, GLOBAL const uint *old_at, int old_n, GLOBAL const double *old, GLOBAL double *hi) {
   START
   int id = first + k, i = old_ids[(size_t) (at[id] >> 16) * sx + (at[id] & 65535)];
   if(i < 0 || i >= old_n || old_at[i] != at[id]) hi[id] = -1;
@@ -585,6 +593,7 @@ KERNEL extend_solution(int n, int is_y, GLOBAL const int *nei, GLOBAL const doub
   if(qty) to[k] = total / qty;
   }
 
+// set the ones which are still not known to 0
 KERNEL finish_seed(int n, GLOBAL double *hi) {
   START
   if(hi[k] < 0) hi[k] = 0;
@@ -691,7 +700,7 @@ FN mat locate(mat M, dd e, double y, int nperiods, GLOBAL const double *periods,
 // or more precisely, of cosh(d/2)-1, but at most 1.
 // points: x and y in band coordinates, and the previous location in Minkowski coordinates
 // Every sum is divided between the given number of consecutive threads.
-KERNEL align_images(int n, int threads, GLOBAL const double *candidates, int npoints, GLOBAL const double *points, 
+KERNEL align_images(int n, int threads, GLOBAL const double *candidates, int npoints, GLOBAL const double *points,
   int nperiods, GLOBAL const double *periods, GLOBAL const double *steps, GLOBAL double *res) {
   START
   double total = 0;
@@ -715,7 +724,7 @@ KERNEL align_images(int n, int threads, GLOBAL const double *candidates, int npo
   }
 
 // the matrix of the given point; the matrices for integer X are given in xmats, starting with xmin
-FN mat locate_point(dd x, double y, double xcenter, double xscale, int xmin, int xcount, GLOBAL const double *xmats, 
+FN mat locate_point(dd x, double y, double xcenter, double xscale, int xmin, int xcount, GLOBAL const double *xmats,
   int nperiods, GLOBAL const double *periods, GLOBAL const double *steps) {
   dd u = dd_mul(dd_sub(x, make_dd(xcenter, 0)), xscale);
   double ix = rint(u.hi);
@@ -796,10 +805,10 @@ FN void blended_point(GLOBAL const double *seam, dd x, double y, double xscale, 
   for(int i=0; i<3; i++) res[i] *= norm;
   }
 
-// For the given points: the matrices of the frames there, 9 numbers each. The third column is the location. 
+// For the given points: the matrices of the frames there, 9 numbers each. The third column is the location.
 // If blend is 0, passages are ignored. parts[k] is the part which moves the k-th point.
-KERNEL place_points(int n, GLOBAL const int *index, GLOBAL const int *parts, int blend, 
-  GLOBAL const int *seam_first, GLOBAL const double *seams, 
+KERNEL place_points(int n, GLOBAL const int *index, GLOBAL const int *parts, int blend,
+  GLOBAL const int *seam_first, GLOBAL const double *seams,
   GLOBAL const double *xhi, GLOBAL const double *xlo, GLOBAL const double *yhi, GLOBAL const double *ylo,
   double xcenter, double xscale, int xmin, int xcount, GLOBAL const double *xmats,
   int nperiods, GLOBAL const double *periods, GLOBAL const double *steps, GLOBAL double *res) {
@@ -818,12 +827,13 @@ KERNEL place_points(int n, GLOBAL const int *index, GLOBAL const int *parts, int
   for(int i=0; i<9; i++) res[9*k+i] = M.m[i];
   }
 
-// Draw the points first .. first+n-1, using 4x4 samples for each. The samples are close to each other, so we need the higher precision only once.
+// Draw the points first .. first+n-1, using 4x4 samples for each. The samples are close to each other, so we need the
+// higher precision only once.
 KERNEL draw_map(int n, int first, GLOBAL const int *nei, GLOBAL const uint *at, int sx, GLOBAL const int *part_of,
-  GLOBAL const int *seam_first, GLOBAL const double *seams, 
+  GLOBAL const int *seam_first, GLOBAL const double *seams,
   GLOBAL const double *xhi, GLOBAL const double *xlo, GLOBAL const double *yhi, GLOBAL const double *ylo,
   double xcenter, double xscale, int xmin, int xcount, GLOBAL const double *xmats,
-  int nperiods, GLOBAL const double *periods, GLOBAL const double *steps, 
+  int nperiods, GLOBAL const double *periods, GLOBAL const double *steps,
   GLOBAL const uint *image, int width, int height, double limit, GLOBAL uint *out) {
   START
   int id = first + k;
@@ -837,7 +847,7 @@ KERNEL draw_map(int n, int first, GLOBAL const int *nei, GLOBAL const uint *at, 
   if(c[1] < 0) c[1] = id;
   if(c[2] < 0) c[2] = id;
   if(c[3] < 0) c[3] = c[1] != id ? c[1] : c[2];
-  
+
   dd x0 = make_dd(xhi[id], xlo[id]);
   int over = yhi[id] > .5;
   double z0 = safe_distance(yhi[id], ylo[id], over), y = band_y(z0, over);
@@ -856,7 +866,7 @@ KERNEL draw_map(int n, int first, GLOBAL const int *nei, GLOBAL const uint *at, 
       }
     M = mat_reduce(M, nperiods, periods);
     }
-  
+
   float F[9];
   for(int i=0; i<9; i++) F[i] = M.m[i];
   float dx[4], dz[4];
@@ -869,10 +879,10 @@ KERNEL draw_map(int n, int first, GLOBAL const int *nei, GLOBAL const uint *at, 
     }
   float ch = cosh(y), sh = sinh(y);
   float half_pi_z = z0 * 1.57079632679489661923, tan0 = tan(z0 * 1.57079632679489661923);
-  
+
   float total[4];
   for(int p=0; p<4; p++) total[p] = 0;
-  
+
   for(int b=0; b<4; b++) for(int a=0; a<4; a++) {
     float fx = a * .25f, fy = b * .25f;
     float w1 = fx * (1-fy), w2 = (1-fx) * fy, w3 = fx * fy;
@@ -910,7 +920,7 @@ KERNEL draw_map(int n, int first, GLOBAL const int *nei, GLOBAL const uint *at, 
       total[p] += top * (1-ay) + bottom * ay;
       }
     }
-  
+
   uint res = 0;
   for(int p=0; p<4; p++) res |= ((uint) (total[p] / 16 + .5f)) << (8*p);
   out[(size_t) (at[id] >> 16) * sx + (at[id] & 65535)] = res;

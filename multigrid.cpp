@@ -28,7 +28,8 @@ const float mg_ratio = 6;           // ratio of the eigenvalues targeted by them
 
 struct mg_hierarchy {
   vector<mg_level> levels;
-  
+
+  // compute inv from the other values
   void init_inverse(mg_level& L) {
     for(int i: {0, 1}) {
       L.inv[i].resize(L.n);
@@ -42,7 +43,7 @@ struct mg_hierarchy {
         } });
       }
     }
-  
+
   void build(const stencil_system& sys) {
     levels.clear();
     levels.emplace_back();
@@ -64,11 +65,12 @@ struct mg_hierarchy {
     init_inverse(L);
     while(coarsen()) ;
     }
-  
+
+  // add the next level; returns false if there is nothing left to connect
   bool coarsen() {
     mg_level C;
     auto& L = levels.back();
-    
+
     // The points are ordered by y (in every region separately), so every row of blocks is a range of indices, both here
     // and in C. Each thread gets a number of whole rows, and it does not need the results of the other threads.
     vector<int> first = {0}, coarse_first;
@@ -80,7 +82,7 @@ struct mg_hierarchy {
       }
     first.push_back(L.n);
     threads = size(first) - 1;
-    
+
     // find the connected components inside the blocks; the neighbors have similar indices, so
     // these trees are very shallow
     vector<int> root(L.n), qty(threads, 0);
@@ -97,13 +99,13 @@ struct mg_hierarchy {
         int a = find(k), b = find(k2);
         if(a < b) root[b] = a; else root[a] = b;
         }
-      } 
+      }
       for(int k=first[t]; k<first[t+1]; k++) if(root[k] == k) qty[t]++;
       });
-    
+
     for(int t=0; t<threads; t++) coarse_first.push_back(C.n), C.n += qty[t];
     coarse_first.push_back(C.n);
-    
+
     L.parent.resize(L.n);
     C.at.resize(C.n);
     in_threads(threads, [&] (int t) {
@@ -117,14 +119,13 @@ struct mg_hierarchy {
         else L.parent[k] = L.parent[r];
         }
       });
-    
-    // stop when there is nothing left to connect
+
     if(C.n == L.n) {
       bool connected = false;
       for(int k=0; k<L.n; k++) for(int j=0; j<L.width; j++) if(L.nei[k * (size_t) L.width + j] >= 0) connected = true;
       if(!connected) { L.parent.clear(); return false; }
       }
-    
+
     C.child_start.assign(C.n + 1, 0);
     C.child.resize(L.n);
     in_threads(threads, [&] (int t) {
@@ -135,11 +136,11 @@ struct mg_hierarchy {
       for(int c=c0; c<c1; c++) pos[c-c0+1] += pos[c-c0], C.child_start[c+1] = pos[c-c0+1];
       for(int k=first[t]; k<first[t+1]; k++) C.child[pos[L.parent[k] - c0]++] = k;
       });
-    
+
     // On a grid with twice larger cells, there are twice fewer connections of twice smaller
     // conductance than what we get by adding them, hence the factor of 1/2.
     for(C.width = 8; !connect(L, C); C.width *= 2) ;
-    
+
     for(int i: {0, 1}) {
       C.extra[i].assign(C.n, 0);
       in_threads(threads, [&] (int t) {
@@ -156,7 +157,8 @@ struct mg_hierarchy {
     levels.push_back(std::move(C));
     return true;
     }
-  
+
+  // find the neighbors in C; returns false if some point has more than C.width of them
   bool connect(const mg_level& L, mg_level& C) {
     size_t W = C.width;
     C.nei.assign(C.n * W, -1);
@@ -183,7 +185,7 @@ struct mg_hierarchy {
       } });
     return ok;
     }
-  
+
   // --- the CPU version of the multigrid cycle ---
 
   struct work { vector<float> x, b, r, d; };
@@ -206,7 +208,8 @@ struct mg_hierarchy {
       r[k] = s;
       }
     }
-  
+
+  // improve w.x; zero = it is known to be 0 now
   void smooth(const mg_level& L, int i, work& w, bool zero) {
     const float hi = 2, lo = hi / mg_ratio, mid = (hi + lo) / 2, sigma = (hi + lo) / (hi - lo);
     float rho = 1 / sigma;
@@ -218,7 +221,7 @@ struct mg_hierarchy {
       for(int k=0; k<L.n; k++) w.d[k] = da * w.d[k] + ra * w.r[k] * L.inv[i][k], w.x[k] += w.d[k];
       }
     }
-  
+
   // improve the solution of the given level, from temp[l].b to temp[l].x
   void cycle(int l, int i) {
     if(size(temp) < size(levels)) temp.resize(levels.size());
@@ -244,10 +247,10 @@ struct multigrid_backend : solver_backend {
   mg_hierarchy mg;
   const stencil_system *sys;
   int current;
-  
+
   void analyze(const stencil_system& s) override { sys = &s; mg.build(s); }
   void factorize(const stencil_system&, int i) override { current = i; }
-  
+
   void solve(const vector<double>& rhs, vector<double>& x) override {
     int N = size(rhs), i = current;
     x.assign(N, 0);

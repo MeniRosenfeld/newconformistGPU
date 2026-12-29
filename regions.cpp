@@ -54,13 +54,12 @@ long long sqdist(ipoint a, ipoint b) {
 // a pixel of a region, and one of the directions
 typedef pair<ipoint, int> direction_at;
 
-// indices of the two boundary points which are the farthest from each other
-// (the first such pair, if there are many). They must be vertices of the convex hull.
-
+// Indices of the two boundary points which are the farthest from each other (the first such pair, if there are many).
+// They must be vertices of the convex hull.
 pair<int, int> farthest_pair(const vector<tuple<ipoint, int>>& ab) {
   std::map<ipoint, int> first_index;
   for(int i=0; i<isize(ab); i++) first_index.emplace(std::get<0>(ab[i]), i);
-  
+
   vector<pair<ipoint, int>> hull;
   auto add_chain = [&] (auto from, auto to) {
     int base = size(hull);
@@ -76,7 +75,7 @@ pair<int, int> farthest_pair(const vector<tuple<ipoint, int>>& ab) {
     };
   add_chain(first_index.begin(), first_index.end());
   add_chain(first_index.rbegin(), first_index.rend());
-  
+
   long long best = 0;
   pair<int, int> res(0, 0);
   for(auto& h1: hull) for(auto& h2: hull) if(h1.second > h2.second) {
@@ -88,18 +87,17 @@ pair<int, int> farthest_pair(const vector<tuple<ipoint, int>>& ab) {
   }
 
 // the points of a closed curve, with a binary tree of bounding boxes, so that we can quickly find the closest ones
-
 struct point_tree {
   struct box {
     int x0, y0, x1, y1;
     void add(const box& b) { x0 = min(x0, b.x0); y0 = min(y0, b.y0); x1 = max(x1, b.x1); y1 = max(y1, b.y1); }
     };
-  
+
   vector<ipoint> points;
   int leaves = 0;
   vector<box> boxes;    // 1 is the root, 2*i and 2*i+1 are the children of i, and the last 'leaves' have 8 points each
   static const int leaf_size = 8;
-  
+
   void build() {
     int needed = (size(points) + leaf_size - 1) / leaf_size;
     for(leaves = 1; leaves < needed; leaves *= 2) ;
@@ -118,14 +116,16 @@ struct point_tree {
     }
   };
 
+// the closest pair of points of two curves
 struct closest_points {
   const point_tree& A;
   const point_tree& B;
   long long best;     // only look for pairs closer than this
-  int a = -1, b = -1;
-  
-  closest_points(const point_tree& _A, const point_tree& _B, long long limit = 1ll << 60) : A(_A), B(_B), best(limit) { search(1, 1); }
-  
+  int a = -1, b = -1;  // indices in the points of A and B, or -1 if there is no such pair
+
+  closest_points(const point_tree& _A, const point_tree& _B, long long limit = 1ll << 60) :
+    A(_A), B(_B), best(limit) { search(1, 1); }
+
   void search(int i, int j) {
     if(point_tree::dist(A.boxes[i], B.boxes[j]) >= best) return;
     bool leaf_a = i >= A.leaves, leaf_b = j >= B.leaves;
@@ -142,7 +142,8 @@ struct closest_points {
     auto length = [] (const point_tree::box& b) { return max(b.x1 - b.x0, b.y1 - b.y0); };
     bool divide_a = !leaf_a && (leaf_b || length(A.boxes[i]) >= length(B.boxes[j]));
     int i1 = divide_a ? 2*i : i, j1 = divide_a ? j : 2*j, i2 = divide_a ? 2*i+1 : i, j2 = divide_a ? j : 2*j+1;
-    if(point_tree::dist(A.boxes[i2], B.boxes[j2]) < point_tree::dist(A.boxes[i1], B.boxes[j1])) std::swap(i1, i2), std::swap(j1, j2);
+    if(point_tree::dist(A.boxes[i2], B.boxes[j2]) < point_tree::dist(A.boxes[i1], B.boxes[j1]))
+      std::swap(i1, i2), std::swap(j1, j2);
     search(i1, j1); search(i2, j2);
     }
   };
@@ -150,6 +151,7 @@ struct closest_points {
 // a cut in the previous frame, or in the current one; 'deep' ones were necessary because of the precision
 struct cut_line { ipoint a, b; int s, deep, used; };
 
+// a region without holes, after making all the cuts; it could be cut again only if it is too deep
 struct found_region {
   int s;                 // the side: 0 (black) or 1 (white)
   ipoint first;          // the first pixel, in the reading order
@@ -171,37 +173,37 @@ struct region_finder {
   // any region. Thus, adjacent pixels are in the same region if these numbers are the same.
   static const unsigned char is_cut = 2, is_edge = 4, is_marked = 8;
   vector<unsigned char> cell;
-  
+
   // directions used when going around the boundaries, as bits
   vector<unsigned char> seen;
-  
+
   // the pixels x0..x1-1 in the row y
   struct run { int y, x0, x1, id; };
   vector<run> runs;         // in the reading order; id is the first run in the same component
   vector<int> row_start;    // the first run in every row
   vector<int> area;         // for the first runs of components
-  
+
   // the results
   vector<found_region> regions;
   vector<run> region_runs;  // for every region, all of its runs; id is the number of pixels in the runs before this one
   vector<cut_line> lines;
-  
+
   vector<cut_line> last_lines;
   int cuts;                 // the number of cuts made since the last time we have computed 'runs'
-  
+
   // what to write to the log
   string log;
-  
+
   template<class... T> void say(const char *format, T... t) {
     char buf[300];
     snprintf(buf, sizeof(buf), format, t...);
     log += buf;
     }
-  
+
   unsigned char& at(ipoint p) { return cell[p.y * (size_t) SX + p.x]; }
-  
+
   // --- preparing the sides ---
-  
+
   void set_sides(const vector<color>& colors) {
     size_t qty = SX * (size_t) SY;
     cell.resize(qty);
@@ -218,11 +220,12 @@ struct region_finder {
       if(x < SX) at({x, y}) = is_edge;
       }
     }
-  
+
+  // change the side of the specks (see badapple_min_speck)
   void remove_specks() {
     int limit = badapple_min_speck >= 0 ? badapple_min_speck : int(4 * size_factor() * size_factor() + .5);
     if(limit < 2) return;
-    
+
     // The first pixel of a speck is different than the ones to the left and above. Specks at the edge of the image are left
     // alone, as they could be larger objects entering it.
     int threads = thread_count(SX * SY);
@@ -233,7 +236,7 @@ struct region_finder {
         for(int x=1; x<SX; x++) if(row[x] != row[x-1] && row[x] != up[x]) candidates[t].push_back(y * SX + x);
         }
       });
-    
+
     // 'seen' is 1 for the current area, and 2 for the ones which are known to be large
     vector<int> area, touched;
     int qty = 0, total = 0;
@@ -265,9 +268,9 @@ struct region_finder {
     for(int p: touched) seen[p] = 0;
     if(qty) say("removed %d specks, %d pixels\n", qty, total);
     }
-  
+
   // --- dividing the image into runs ---
-  
+
   void find_runs() {
     int threads = thread_count(SX * SY);
     vector<vector<run>> found(threads);
@@ -292,7 +295,7 @@ struct region_finder {
     runs.clear();
     for(auto& f: found) runs.insert(runs.end(), f.begin(), f.end());
     for(int y=0; y<SY; y++) row_start[y+1] += row_start[y];
-    
+
     // connect them
     int n = size(runs);
     for(int i=0; i<n; i++) runs[i].id = i;
@@ -313,14 +316,14 @@ struct region_finder {
       }
     cuts = 0;
     }
-  
+
   // --- boundaries ---
 
   // a component to be processed; the first contour is the outer one, and the other ones are holes
   struct piece { ipoint first; int size; vector<vector<direction_at>> contours; };
-  
+
   static bool later(const piece& a, const piece& b) { return b.first < a.first; }
-  
+
   // go around the boundary, starting from the given pixel and the direction leading outside
   vector<direction_at> trace(ipoint p, int d) {
     vector<direction_at> res;
@@ -337,19 +340,19 @@ struct region_finder {
     while(!(p == start && d == start_d));
     return res;
     }
-  
+
   void forget(const vector<direction_at>& contour) { for(auto& c: contour) seen[c.first.y * (size_t) SX + c.first.x] = 0; }
-  
+
   // is there a boundary here?
   bool leads_outside(const direction_at& c) { return at(c.first + dv[c.second]) != at(c.first); }
-  
+
   // the number of pixels inside; negative for holes
   int area_inside(const vector<direction_at>& contour) {
     int res = 0;
     for(auto& c: contour) if(!(c.second & 1) && leads_outside(c)) res += c.second ? -c.first.x : c.first.x + 1;
     return res;
     }
-  
+
   // --- making the cuts ---
 
   // How much the cut from a to b is similar to one of the previous ones, from 0 (none) to 1 (the same). Each of them can be
@@ -368,12 +371,12 @@ struct region_finder {
     if(use && which) which->used = true;
     return best;
     }
-  
+
   // the ends can move by this in one frame
   static ld similarity_limit(const cut_line& l) { return 8 * size_factor() + sqrt(ld(sqdist(l.a, l.b))) / 4; }
-  
+
   static ld memory_factor(ld similarity) { return 1 + (badapple_cut_memory - 1) * similarity; }
-  
+
   // call f for the points of a line
   template<class F> static void draw_line(ipoint a, ipoint b, const F& f) {
     int steps = max(1, max(abs(b.x - a.x), abs(b.y - a.y))) * 2;
@@ -384,7 +387,7 @@ struct region_finder {
       last = p;
       }
     }
-  
+
   // cut along this line, adding the pixels which do not belong to the region anymore to 'removed'
   void remove_line(ipoint a, ipoint b, int s, bool deep, vector<ipoint>& removed) {
     say("removing line from %d,%d to %d,%d\n", a.x, a.y, b.x, b.y);
@@ -392,7 +395,7 @@ struct region_finder {
     cuts++;
     int width = badapple_cut ? badapple_cut : int(3 * size_factor() + .5);
     int lo = -(width-1)/2, hi = width/2;
-    
+
     // the ends of the line could also cover some pixels of another region, so take only what is connected to the center
     vector<ipoint> marked, queue;
     draw_line(a, b, [&] (ipoint p) {
@@ -407,7 +410,7 @@ struct region_finder {
     for(auto p: marked) if(at(p) == is_marked) at(p) = s;
     removed.insert(removed.end(), queue.begin(), queue.end());
     }
-  
+
   // what is left after removing these pixels
   void add_pieces(const vector<ipoint>& removed, int s, vector<piece>& todo) {
     vector<piece> res;
@@ -431,18 +434,19 @@ struct region_finder {
       std::push_heap(todo.begin(), todo.end(), later);
       }
     }
-  
+
   // start the contour from the first pixel
   void set_start(piece& P) {
     auto& c = P.contours[0];
     auto best = c.begin();
     for(auto it = c.begin(); it != c.end(); ++it) if(leads_outside(*it) && *it < *best) best = it;
     // the very first one does not have to lead outside
-    if(!leads_outside(*best)) for(auto it = c.begin(); it != c.end(); ++it) if(leads_outside(*it) && (!leads_outside(*best) || *it < *best)) best = it;
+    if(!leads_outside(*best)) for(auto it = c.begin(); it != c.end(); ++it)
+      if(leads_outside(*it) && (!leads_outside(*best) || *it < *best)) best = it;
     std::rotate(c.begin(), best, c.end());
     P.first = c[0].first;
     }
-  
+
   // Cut all the holes at once. Every one is connected to the outside, or to another hole, by the shortest lines possible
   // (this is a minimum spanning tree).
   void remove_holes(const piece& P, int s, vector<ipoint>& removed) {
@@ -453,7 +457,7 @@ struct region_finder {
       for(auto& e: P.contours[c]) if((pts.empty() || !(pts.back() == e.first)) && (!c || leads_outside(e))) pts.push_back(e.first);
       trees[c].build();
       }
-    
+
     // The components have to be connected in the order of dist, but finding all of the distances exactly would be a waste of
     // time, so first we have only lower bounds.
     struct connection { ld dist; int ca, cb; bool exact; ipoint a, b; };
@@ -461,12 +465,12 @@ struct region_finder {
     vector<connection> heap;
     for(int a=0; a<components; a++) for(int b=a+1; b<components; b++)
       heap.push_back({ld(point_tree::dist(trees[a].boxes[1], trees[b].boxes[1])), a, b, false, {}, {}});
-    
+
     auto value = [&] (ipoint a, ipoint b) {
       ld factor = memory_factor(similar_to_last(a, b, s));
       return sqdist(a, b) / (factor * factor);
       };
-    
+
     // continue the lines from the previous frame, if possible
     if(badapple_cut_memory > 1) for(auto& l: last_lines) if(l.s == s && !l.used) {
       struct place { int component, index; };
@@ -504,7 +508,7 @@ struct region_finder {
         heap.push_back({now, a1.component, b1.component, true, pa, pb});
         }
       }
-    
+
     std::make_heap(heap.begin(), heap.end(), worse);
     vector<int> up(components);
     for(int i=0; i<components; i++) up[i] = i;
@@ -532,12 +536,12 @@ struct region_finder {
       }
     say("removed %d holes\n", components - 1);
     }
-  
+
   // --- choosing the cuts of a region without holes ---
-  
+
   // buckets for find_facing
   vector<int> bucket_start, bucket, index_at;
-  
+
   // For every step with direction 0 or 1, go straight in the opposite direction, until there is a step with that direction.
   // We will never leave the region this way, so this is the closest one in the same row or column.
   void find_facing(found_region& R) {
@@ -568,7 +572,7 @@ struct region_finder {
     R.facing.clear();
     for(int i=0; i<os; i++) if(outer[i].second < 2) R.facing.push_back({i, partner[i][0], partner[i][1]});
     }
-  
+
   // cut this piece, or add it to the regions
   void process(piece&& P, vector<piece>& todo) {
     int s = at(P.first);
@@ -579,12 +583,12 @@ struct region_finder {
       add_pieces(removed, s, todo);
       return;
       }
-    
+
     found_region R;
     R.s = s; R.first = P.first; R.size = P.size;
     R.outer = std::move(P.contours[0]);
     find_facing(R);
-    
+
     // find the best cut
     ld bestval = HUGE_VAL;
     // the best cut again, but preferring the previous ones; it is made if the value is less than 1
@@ -600,7 +604,7 @@ struct region_finder {
       if(!idist) continue;
       ld val = ld(dist+1) / idist;
       auto a = R.outer[i].first, b = R.outer[j].first;
-      
+
       // most cuts are too bad to matter, whatever was in the previous frame
       if(val * min<ld>(ratio, 20) < badapple_cut_memory) {
         ld pval = val * ratio / memory_factor(similar_to_last(a, b, s));
@@ -612,11 +616,11 @@ struct region_finder {
           }
         if(pval < preferred) preferred = pval, pcl1 = a, pcl2 = b, pdeep = deep;
         }
-      
+
       if(val < bestval) bestval = val, R.cl1 = a, R.cl2 = b;
       }
     say("boundary of length %d, best cut %.4f, cut ratio = %.1f\n", os, double(bestval), double(ratio));
-    
+
     if(preferred < 1) {
       similar_to_last(pcl1, pcl2, s, false, true);
       remove_line(pcl1, pcl2, s, pdeep, removed);
@@ -626,14 +630,14 @@ struct region_finder {
     R.can_cut = bestval * 20 < 1;
     regions.push_back(std::move(R));
     }
-  
+
   // continue until there is nothing to cut; the regions which we already have are not changed
   void find_regions() {
     while(true) {
       find_runs();
       std::map<ipoint, int> known;
       for(int i=0; i<isize(regions); i++) known[regions[i].first] = i;
-      
+
       vector<int> new_id(runs.size(), -1);
       vector<piece> todo;
       for(int i=0; i<isize(runs); i++) {
@@ -655,7 +659,7 @@ struct region_finder {
         }
       if(todo.empty()) break;
       for(auto& P: todo) for(auto& c: P.contours) forget(c);
-      
+
       std::make_heap(todo.begin(), todo.end(), later);
       while(todo.size()) {
         std::pop_heap(todo.begin(), todo.end(), later);
@@ -667,7 +671,8 @@ struct region_finder {
       }
     collect_runs();
     }
-  
+
+  // prepare region_runs
   void collect_runs() {
     std::map<ipoint, int> which;
     for(int i=0; i<isize(regions); i++) which[regions[i].first] = i, regions[i].runs = 0;
@@ -691,8 +696,8 @@ struct region_finder {
     int total = 0;
     for(auto& r: region_runs) r.id = total, total += r.x1 - r.x0;
     }
-  
-  // prepare a new frame
+
+  // find the regions of a new frame; 'previous' contains the cuts made in the last one
   void start(const vector<color>& colors, const vector<cut_line>& previous) {
     log = "";
     last_lines = previous;
@@ -700,7 +705,7 @@ struct region_finder {
     set_sides(colors);
     find_regions();
     }
-  
+
   // the number of the given pixel of the given region, in region_runs, or -1
   int find_pixel(const found_region& R, ipoint p) const {
     auto b = region_runs.begin() + R.first_run, e = b + R.runs;
@@ -709,34 +714,38 @@ struct region_finder {
     --it;
     return it->y == p.y && p.x < it->x1 ? it->id + p.x - it->x0 : -1;
     }
-  
+
   // and the other way around
   ipoint pixel_at(int id) const {
     auto it = std::upper_bound(region_runs.begin(), region_runs.end(), id, [] (int id, const run& r) { return id < r.id; });
     --it;
     return ipoint(it->x0 + id - it->id, it->y);
     }
-  
+
   // call f for all the pixels of the given region
   template<class F> void for_pixels(const found_region& R, const F& f) const {
-    for(int i=R.first_run; i<R.first_run+R.runs; i++) for(int x=region_runs[i].x0; x<region_runs[i].x1; x++) f(ipoint(x, region_runs[i].y));
+    for(int i=R.first_run; i<R.first_run+R.runs; i++) {
+      auto& r = region_runs[i];
+      for(int x=r.x0; x<r.x1; x++) f(ipoint(x, r.y));
+      }
     }
-  
+
   // --- regions which are too deep ---
   // these functions only make the cuts; after that, remove the region from the list, and call find_regions
-  
+
+  // the best cut according to 'process'
   void cut_anywhere(const found_region& R) {
     vector<ipoint> removed;
     similar_to_last(R.cl1, R.cl2, R.s, false, true);
     remove_line(R.cl1, R.cl2, R.s, true, removed);
     }
-  
+
   // Cut off the branches containing the given points. e0 and e1 are the ends of the band, as indices in outer.
   void cut_branches(const found_region& R, const vector<ipoint>& points, int e0, int e1) {
     int os = size(R.outer);
     std::map<direction_at, int> index_of;
     for(int i=0; i<os; i++) index_of.emplace(R.outer[i], i);
-    
+
     // the lines are not drawn until we know all of them
     vector<pair<ipoint, ipoint>> chosen;
     vector<char> gone(os, false);

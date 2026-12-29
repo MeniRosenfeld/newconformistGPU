@@ -1,5 +1,11 @@
 // using the GPU, via OpenCL (CAP_OPENCL) or CUDA (CAP_CUDA)
 // (not a part of the original newconformist; see CHANGES.md)
+//
+// multigrid_solver is the GPU version of multigrid.cpp, and 'backend' makes it available as '-solver gpu'. The Bad Apple
+// maker uses 'renderer' instead, which computes all the regions of a frame together, and also draws them. The code
+// executed on the GPU is in gpu_kernels.cpp.
+
+#include <deque>
 
 #if CAP_OPENCL
 #define CL_TARGET_OPENCL_VERSION 120
@@ -18,7 +24,6 @@ const char *kernel_source =
 ;
 
 int device_id = 0;
-bool initialized;
 
 // --- the parts which are different in OpenCL and CUDA ---
 
@@ -40,7 +45,7 @@ void init_device() {
   clGetPlatformIDs(0, nullptr, &qty);
   vector<cl_platform_id> platforms(qty);
   if(qty) check(clGetPlatformIDs(qty, platforms.data(), nullptr), "clGetPlatformIDs");
-  
+
   // GPUs go first
   vector<cl_device_id> devices;
   for(cl_device_type type: { CL_DEVICE_TYPE_GPU, CL_DEVICE_TYPE_ACCELERATOR, CL_DEVICE_TYPE_CPU }) for(auto p: platforms) {
@@ -53,7 +58,7 @@ void init_device() {
   if(devices.empty()) die("no OpenCL devices found");
   if(device_id < 0 || device_id >= isize(devices)) die("there are only " + std::to_string(devices.size()) + " OpenCL devices");
   auto device = devices[device_id];
-  
+
   char name[256] = "";
   clGetDeviceInfo(device, CL_DEVICE_NAME, sizeof(name), name, nullptr);
   printf("OpenCL device: %s\n", name);
@@ -131,7 +136,7 @@ void init_device() {
   printf("CUDA device: %s\n", name);
   check(cuDevicePrimaryCtxRetain(&context, device), "cuDevicePrimaryCtxRetain");
   check(cuCtxSetCurrent(context), "cuCtxSetCurrent");
-  
+
   nvrtcProgram prog;
   if(nvrtcCreateProgram(&prog, kernel_source, "gpu_kernels.cpp", 0, nullptr, nullptr) != NVRTC_SUCCESS) die("nvrtcCreateProgram failed");
   const char *options[] = { "-DUSE_CUDA", "--std=c++14" };
@@ -180,18 +185,8 @@ void launch(kernel k, const char *name, int n, const vector<pair<const void*, si
 
 // --- common ---
 
-extern bool profile;
-void print_profile();
-
-void init() {
-  if(initialized) return;
-  initialized = true;
-  init_device();
-  if(profile) atexit([] { print_profile(); });
-  }
-
 // the time taken by every kernel; measuring it makes everything slower
-bool profile;
+bool profile = false;
 struct profile_data { ld time = 0, longest = 0; long long qty = 0; };
 std::map<string, profile_data> profiled;
 
@@ -214,8 +209,18 @@ void print_profile() {
   printf("GPU profile: %.3Lf s in total\n", total);
   for(auto& p: v) {
     auto& d = profiled[p.second];
-    printf("  %8.3Lf s %5.1Lf%% %8lld times %9.4Lf ms each, longest %9.3Lf ms: %s\n", d.time, 100 * d.time / total, d.qty, 1000 * d.time / d.qty, 1000 * d.longest, p.second.c_str());
+    printf("  %8.3Lf s %5.1Lf%% %8lld times %9.4Lf ms each, longest %9.3Lf ms: %s\n",
+      d.time, 100 * d.time / total, d.qty, 1000 * d.time / d.qty, 1000 * d.longest, p.second.c_str());
     }
+  }
+
+// this has to be called before anything else is done
+void init() {
+  static bool initialized = false;
+  if(initialized) return;
+  initialized = true;
+  init_device();
+  if(profile) atexit(print_profile);
   }
 
 // an array in the memory of the GPU; the memory is reused when the size changes
@@ -226,7 +231,7 @@ struct buffer {
   buffer(const buffer&) = delete;
   void operator = (const buffer&) = delete;
   ~buffer() { if(capacity) release(h); }
-  
+
   void need(size_t bytes) {
     // zero-sized buffers are not allowed
     if(!bytes) bytes = 8;
@@ -236,12 +241,19 @@ struct buffer {
     h = allocate(bytes);
     capacity = bytes;
     }
-  
+
   void swap(buffer& b) { std::swap(h, b.h); std::swap(capacity, b.capacity); }
-  
-  template<class T> void upload(const T *data, size_t qty) { need(qty * sizeof(T)); if(qty) profiling("copying to the GPU", [&] { write(h, data, qty * sizeof(T)); }); }
+
+  template<class T> void upload(const T *data, size_t qty) {
+    need(qty * sizeof(T));
+    if(qty) profiling("copying to the GPU", [&] { write(h, data, qty * sizeof(T)); });
+    }
   template<class T> void upload(const vector<T>& v) { upload(v.data(), v.size()); }
-  template<class T> void download(T *data, size_t qty) { if(qty) profiling("copying from the GPU", [&] { read(h, data, qty * sizeof(T)); }); }
+
+  // the vector should already have the right size
+  template<class T> void download(T *data, size_t qty) {
+    if(qty) profiling("copying from the GPU", [&] { read(h, data, qty * sizeof(T)); });
+    }
   template<class T> void download(vector<T>& v) { download(v.data(), v.size()); }
   };
 
@@ -255,29 +267,45 @@ template<class... T> void run(const char *name, int n, const T&... args) {
   static std::map<string, kernel> kernels;
   if(!n) return;
   if(!kernels.count(name)) kernels[name] = find_kernel(name);
-  profiling(n < 200000 ? name + string(" (small)") : string(name), [&] { launch(kernels[name], name, n, { argument(n), argument(args)... }); });
+  profiling(n < 200000 ? name + string(" (small)") : string(name), [&] {
+    launch(kernels[name], name, n, { argument(n), argument(args)... });
+    });
   }
 
 // --- solving the equations ---
 
 struct multigrid_solver {
 
-  // see mg_level
-  struct level { int n, width; buffer at, nei, weight, links, extra[2], inv[2], parent, child_start, child, x[2], b, d; int current; };
+  // see mg_level; 'links' is explained at make_links in gpu_kernels.cpp
+  struct level {
+    int n, width;
+    buffer at, nei, weight, links, extra[2], inv[2], parent, child_start, child;
+    // used by 'cycle'; the current solution is x[current]
+    buffer x[2], b, d;
+    int current;
+    };
 
   std::deque<level> levels;
-  int N;
+  int N;                              // the number of the unknowns
   // from this level on, everything is so small that the CPU is faster; it is the first one in mg
   int host_level;
   mg_hierarchy mg;
-  
-  buffer diag[2], rhs[2], hi[2], lo[2], p, pout, q, r, rout, dx, dxout, partial, partial2;
+
+  // for X and Y: the equations (see stencil_system), and the solution, which is hi+lo
+  buffer diag[2], rhs[2], hi[2], lo[2];
+  // conjugate gradients; the kernels write to the 'out' ones, which are then swapped with the original ones
+  buffer p, pout, q, r, rout, dx, dxout;
+  int iterations;
+  // sums
+  buffer partial, partial2;
+  const int parts = 1 << 18, parts2 = 1 << 12;
+  // creating the equations and the grids; ids are the numbers of the unknowns in all the pixels
   buffer ids, runs, boundary, root, slots, counts, failed;
-  
+
   // the solution of the last frame, see keep_solution
   int old_n = 0;
   buffer old_ids, old_at, old[2];
-  
+
   void set_size(int n) {
     init();
     N = n;
@@ -293,7 +321,7 @@ struct multigrid_solver {
       }
     for(auto b: {&p, &pout, &q, &r, &rout, &dx, &dxout}) b->need(N * sizeof(double));
     }
-  
+
   // use the given equations
   void prepare(const stencil_system& sys) {
     set_size(size(sys.nei));
@@ -311,7 +339,7 @@ struct multigrid_solver {
       }
     build_grids();
     }
-  
+
   // The equations for regions of an image, given as runs of pixels and their boundaries; see number_pixels and set_boundary
   // in gpu_kernels.cpp. The regions cannot have any holes.
   void prepare(int n, const vector<int>& run_data, const vector<int>& boundary_data) {
@@ -325,7 +353,7 @@ struct multigrid_solver {
     run("make_equations", N, float(edge_boundary ? 2 : 1), L.nei, diag[0], diag[1], rhs[0], rhs[1], L.extra[0], L.extra[1]);
     build_grids();
     }
-  
+
   // given the numbers of something in every group, compute the numbers of the first ones; returns the total
   int number_groups(int groups) {
     vector<int> v(groups);
@@ -335,7 +363,7 @@ struct multigrid_solver {
     counts.upload(v);
     return total;
     }
-  
+
   void build_grids() {
     inverse(0);
     for(host_level = 0; host_level == 0 || (levels[host_level].n > 2000 && host_level < 16); host_level++) {
@@ -349,7 +377,7 @@ struct multigrid_solver {
       G.links.need(G.n * sizeof(int));
       run("make_links", G.n, G.width, int(l == 0), G.nei, G.weight, G.extra[0], G.extra[1], G.links);
       }
-    
+
     // the rest is computed by the CPU
     auto& G = levels[host_level];
     mg.levels.clear();
@@ -367,7 +395,8 @@ struct multigrid_solver {
       }
     while(mg.coarsen()) ;
     }
-  
+
+  // the same as mg_hierarchy::init_inverse
   void inverse(int l) {
     auto& L = levels[l];
     for(int i: {0, 1}) {
@@ -375,13 +404,13 @@ struct multigrid_solver {
       run("inverse_diagonal", L.n, L.width, int(l == 0), L.nei, L.weight, L.extra[i], L.inv[i]);
       }
     }
-  
+
   // the same as mg_hierarchy::coarsen
   void coarsen(int l) {
     auto &L = levels[l], &C = levels[l+1];
     int finest = l == 0;
-    const int group = 256;
-    
+    const int group = 256;    // GROUP in gpu_kernels.cpp
+
     int groups = (L.n + group - 1) / group;
     root.need(L.n * sizeof(int));
     run("coarse_roots", L.n, L.width, finest, L.at, L.nei, root);
@@ -391,7 +420,7 @@ struct multigrid_solver {
     L.parent.need(L.n * sizeof(int)); C.at.need(C.n * sizeof(int));
     run("number_roots", groups, L.n, root, counts, L.at, L.parent, C.at);
     run("set_parents", L.n, root, L.parent);
-    
+
     groups = (C.n + group - 1) / group;
     slots.need(C.n * sizeof(int));
     C.child_start.need((C.n + 1) * sizeof(int)); C.child.need(L.n * sizeof(int));
@@ -403,7 +432,7 @@ struct multigrid_solver {
     run("clear_ints", C.n, slots);
     run("list_children", L.n, L.parent, C.child_start, slots, C.child);
     run("sort_children", C.n, C.child_start, C.child);
-    
+
     vector<int> flag = {1};
     for(C.width = 8; flag[0]; C.width *= 2) {
       C.nei.need(C.n * (size_t) C.width * sizeof(int)); C.weight.need(C.n * (size_t) C.width * sizeof(float));
@@ -412,20 +441,20 @@ struct multigrid_solver {
       failed.download(flag);
       if(!flag[0]) break;
       }
-    
+
     for(int i: {0, 1}) C.extra[i].need(C.n * sizeof(float));
     run("coarse_extra", C.n, C.child_start, C.child, L.extra[0], L.extra[1], C.extra[0], C.extra[1]);
     inverse(l+1);
     }
-  
+
   // run a kernel which needs the equations of a level
   template<class... T> void run_grid(const char *kernel, int n, int l, int i, const T&... args) {
     auto& G = levels[l];
     run(kernel, n, G.width, int(l == 0), G.links, G.nei, G.weight, G.extra[i], G.inv[i], args...);
     }
-  
-  // The same as mg_hierarchy::cycle, but the consecutive steps are done together where possible, so that the memory is accessed
-  // less. In the finest grid, returns the scalar product of b and the solution.
+
+  // The same as mg_hierarchy::cycle, but the consecutive steps are done together where possible, so that the memory is
+  // accessed less. In the finest grid, returns the scalar product of b and the solution.
   double cycle(int l, int i) {
     auto& G = levels[l];
     if(l == host_level) {
@@ -438,40 +467,43 @@ struct multigrid_solver {
       G.current = 0;
       return 0;
       }
-    
+
     static_assert(mg_smoothing >= 2, "smooth_start does two steps");
     const float hi = 2, lo = hi / mg_ratio, mid = (hi + lo) / 2, sigma = (hi + lo) / (hi - lo);
     float da[mg_smoothing], ra[mg_smoothing], rho = 1 / sigma;
     da[0] = 0; ra[0] = 1 / mid;
-    for(int m=1; m<mg_smoothing; m++) { float rho1 = 1 / (2 * sigma - rho); da[m] = rho * rho1; ra[m] = 4 * rho1 / (hi - lo); rho = rho1; }
-    
+    for(int m=1; m<mg_smoothing; m++) {
+      float rho1 = 1 / (2 * sigma - rho);
+      da[m] = rho * rho1; ra[m] = 4 * rho1 / (hi - lo); rho = rho1;
+      }
+
     auto smooth = [&] (int m) {
       run_grid("smooth", G.n, l, i, G.b, G.d, G.x[G.current], G.x[!G.current], da[m], ra[m], int(m == mg_smoothing-1));
       G.current = !G.current;
       };
-    
+
     G.current = 0;
     run_grid("smooth_start", G.n, l, i, G.b, G.d, G.x[0], ra[0], da[1], ra[1]);
     for(int m=2; m<mg_smoothing; m++) smooth(m);
-    
+
     auto& C = levels[l+1];
     run_grid("restrict_residual", C.n, l, i, G.b, G.x[G.current], C.child_start, C.child, C.b);
     cycle(l+1, i);
-    
+
     run_grid("smooth_corrected", G.n, l, i, G.b, G.d, G.x[G.current], G.x[!G.current], G.parent, C.x[C.current], ra[0]);
     G.current = !G.current;
     const int last = mg_smoothing-1;
     for(int m=1; m<last; m++) smooth(m);
     if(l) { smooth(last); return 0; }
-    
-    double res = total("smooth_last", G.width, 1, G.links, G.nei, G.weight, G.extra[i], G.inv[i], G.b, G.d, G.x[G.current], G.x[!G.current], da[last], ra[last]);
+
+    double res = total("smooth_last", G.width, 1, G.links, G.nei, G.weight, G.extra[i], G.inv[i],
+      G.b, G.d, G.x[G.current], G.x[!G.current], da[last], ra[last]);
     G.current = !G.current;
     return res;
     }
-  
-  const int parts = 1 << 18, parts2 = 1 << 12;
-  
-  // the sum of the partial results computed by the given kernel
+
+  // The sum of the partial results computed by the given kernel. They are added in two steps, so that the first one can use
+  // enough threads, and there is not much to copy after the second one.
   template<class... T> double total(const char *kernel, const T&... args) {
     partial.need(parts * sizeof(double)); partial2.need(parts2 * sizeof(double));
     int m = min(parts, N), m2 = min(parts2, m);
@@ -483,7 +515,8 @@ struct multigrid_solver {
     for(double d: res) sum += d;
     return sum;
     }
-  
+
+  // the greatest absolute value
   double largest(const buffer& b) {
     partial.need(parts * sizeof(double));
     vector<double> res(min(parts, N));
@@ -493,14 +526,14 @@ struct multigrid_solver {
     for(double d: res) if(!(d <= best)) best = d;
     return best;
     }
-  
+
   // Keep the current solution, to use it as the starting point for the next frame. After that, it is not available anymore.
   void keep_solution() {
     old_n = N;
     old_ids.swap(ids); old_at.swap(levels[0].at);
     for(int i: {0, 1}) old[i].swap(hi[i]);
     }
-  
+
   // Solve for the right hand side in r, up to the given relative error; the result is in dx. Also stop when enough(),
   // called with the number of iterations done, returns true.
   void approximate(int i, double precision, const std::function<bool(int)>& enough = nullptr) {
@@ -524,17 +557,12 @@ struct multigrid_solver {
       }
     iterations += iter;
     }
-  
-  int iterations;
-  
+
   // solve for X (i=0) or Y (i=1); the result is hi[i] + lo[i], up to the given absolute error
-  // if 'improve' is set, start with the current values
-  void solve(int i, double precision, bool improve = false) {
+  void solve(int i, double precision) {
     iterations = 0;
-    if(!improve) {
-      run("clear", N, hi[i]);
-      run("clear", N, lo[i]);
-      }
+    run("clear", N, hi[i]);
+    run("clear", N, lo[i]);
     // more is not possible in one step, because of the precision of double
     double step = 1e-10;
     for(int iter=0; iter<6; iter++) {
@@ -552,12 +580,13 @@ struct multigrid_solver {
     }
   };
 
+// '-solver gpu'
 struct backend : solver_backend {
   multigrid_solver s;
   void analyze(const stencil_system& sys) override { s.prepare(sys); }
   void factorize(const stencil_system&, int) override {}
   void solve(const vector<double>&, vector<double>&) override { die("not used"); }
-  
+
   void solve_precisely(const stencil_system&, int i, vector<ld>& x) override {
     s.solve(i, 1e-20);
     vector<double> hi(s.N), lo(s.N);
@@ -569,34 +598,60 @@ struct backend : solver_backend {
 
 // --- images ---
 
-// see 'locate' in gpu_kernels.cpp
+// the same as in gpu_kernels.cpp: see 'locate', and 'soft cuts'
 const int max_steps = 24;
+const int seam_size = 24;
 
 // for the greater ones, the images would not be accurate
 const ld max_depth = 50;
 
 void flatten(vector<double>& to, const transmatrix& T) { for(ld x: T) to.push_back(x); }
 
+// everything needed by the Bad Apple maker
 struct renderer {
 
   // a part of the system which is drawn separately
   struct region {
     int first, qty;
-    // which way it was in the last frame (see seed_solution), or -1 if we should not use it
+    // whether its ends are exchanged since the last frame (0 or 1), or -1 if the last solution should not be used
     int seed = -1;
     ld cscale = 0, xcenter = 0, depth = 0;
     // the unknowns which are too deep (not all of them), starting from the deepest one
     vector<pair<ld, int>> too_deep;
     };
-  
+
   multigrid_solver solver;
   vector<region> regions;
-  
-  buffer steps, periods, out, images[2], chunks, index, result, candidates, points, xmats;
-  buffer part_of, index_parts, seam_first, seams;
+
+  // the images, their periods, and the steps used by 'locate'
+  buffer images[2], periods, steps;
   int width[2], height[2], nperiods;
   vector<transmatrix> period_matrices;
-  
+
+  // For measure and find_change, the regions are divided into chunks, and the chunks between threads. chunk_owner is the
+  // region of every chunk, and chunk_threads is the same as in gpu_kernels.cpp.
+  buffer chunks;
+  vector<int> chunk_owner;
+  static const int chunk_threads = 64;
+
+  // used by solve_visible: an earlier value of dx, how much the solution has changed since then in every chunk and
+  // thread, and whether the solution for Y was started from the last frame
+  buffer checked;
+  vector<double> changes;
+  bool seeded = false;
+  // are there any points which are very close to the boundary?
+  bool deep = false;
+
+  // the parts of the regions, and how they are moved; see set_moves and set_seams
+  buffer part_of, xmats, seam_first, seams;
+  // the scale and the range of the integer coordinates, for the last region given to set_moves
+  ld xscale;
+  int xmin, xcount;
+
+  // the output, and the arguments and results of other kernels
+  buffer out, index, index_parts, candidates, points, result;
+
+  // set_periods and set_image have to be called once, before the first frame
   void set_periods(const vector<transmatrix>& matrices) {
     init();
     period_matrices = matrices;
@@ -619,7 +674,7 @@ struct renderer {
       }
     steps.upload(data);
     }
-  
+
   void set_image(int id, const bitmap& b) {
     init();
     width[id] = b.s->w; height[id] = b.s->h;
@@ -643,15 +698,15 @@ struct renderer {
       run("clear", N, S.lo[i]);
       }
     checked.need(N * sizeof(double));
-    
+
     bool good = false;
     for(int pass=0; pass<8 && !good; pass++) {
       // The scale of X should be approximately known. If it is not, guess that the regions are long; we check this later.
       if(!i && known) measure(true);
       else if(!i) for(auto& r: regions) r.cscale = .02;
       run("exact_residual", N, S.levels[0].nei, S.diag[i], S.rhs[i], S.hi[i], S.lo[i], S.r);
-      // the next iterations to remember the solution (0 = already done), and to measure the change since then
-      // more are always needed when starting from 0
+      // The next iterations to remember the solution (0 = already done), and to measure the change since then. When starting
+      // from 0, more of them are always needed.
       int store = known ? 0 : 6, check = store + 3;
       if(!store) run("clear", N, checked);
       // The error is about 50 times smaller after three more iterations. So, if the change was at most 0.02 units,
@@ -662,7 +717,8 @@ struct renderer {
         find_change(i);
         ld c = change(i);
         if(c < .02) return good = true;
-        // this takes some time, so do it again only when we could be ready, even if the error is 1000 times smaller each time
+        // This takes some time, so do it again only when we could be ready, even if every three iterations make the error
+        // 1000 times smaller.
         int steps = c < 1e30 ? max(1, int(log(c / .02) / log(1000))) : 1;
         check = iter + 3 * steps; store = check - 3;
         if(store == iter) run("copy_solution", N, S.dx, checked);
@@ -679,12 +735,7 @@ struct renderer {
       }
     printf("  %s: %d iterations%s\n", i ? "Y" : "X", S.iterations, good ? "" : ", but this is still not precise");
     }
-  
-  bool seeded = false;
-  
-  // an earlier value of dx
-  buffer checked;
-  
+
   // The largest distance by which the points have moved, measured by find_change. For X, this uses cscale,
   // so it can be called again when it is corrected.
   ld change(int i) {
@@ -697,9 +748,8 @@ struct renderer {
       }
     return res;
     }
-  
-  vector<double> changes;    // for every chunk and thread
-  
+
+  // compare dx with 'checked'
   void find_change(int i) {
     int n = size(chunk_owner) * chunk_threads;
     result.need(n * sizeof(double));
@@ -708,7 +758,7 @@ struct renderer {
     changes.resize(n);
     result.download(changes);
     }
-  
+
   // Use the solution from the last frame; returns false if this is not worth doing. Even if the regions change only by single
   // pixels, the errors close to these pixels are large, and removing them takes as long as starting from 0. So, this helps
   // only when almost nothing has changed.
@@ -718,7 +768,8 @@ struct renderer {
     for(auto& r: regions) if(r.seed >= 0) any = true;
     if(!any || !S.old_n) return false;
     for(auto& r: regions)
-      run("seed_solution", r.qty, r.first, r.seed, SX, S.levels[0].at, S.old_ids, S.old_at, r.seed >= 0 ? S.old_n : 0, S.old[i], S.hi[i]);
+      run("seed_solution", r.qty, r.first, r.seed, SX, S.levels[0].at,
+        S.old_ids, S.old_at, r.seed >= 0 ? S.old_n : 0, S.old[i], S.hi[i]);
     // some pixels could be new
     for(int k=0; k<2; k++) {
       run("extend_solution", S.N, i, S.levels[0].nei, S.hi[i], S.dx);
@@ -730,7 +781,7 @@ struct renderer {
     double from_last = S.total("dot_product", S.r, S.r), from_zero = S.total("dot_product", S.rhs[i], S.rhs[i]);
     return from_last < 1e-4 * from_zero;
     }
-  
+
   // Compute the map; the regions should have first and qty given. First call solver.prepare, and then solve_y, which also
   // computes depth.
   void solve_y() {
@@ -744,43 +795,35 @@ struct renderer {
       measure(false);
       }
     }
-  
-  bool deep;
-  
+
   // points closer to the boundary than this are not drawn; the ones which matter are farther
   double limit() { return deep ? 1e-23 : 1e-15; }
-  
+
   void solve_x() {
     solve_visible(0);
     measure(true);
     }
 
+  // the band coordinate y, for Y = hi+lo
   static ld band_y(double hi, double lo) {
     static const ld pi = acos(ld(-1));
     if(hi > .5) return log(tan(pi/2 * ((1 - ld(hi)) - lo)));
     return -log(tan(pi/2 * (ld(hi) + lo)));
     }
-  
-  // the region of every chunk
-  vector<int> chunk_owner;
-  // the number of results from every chunk, as in gpu_kernels.cpp
-  static const int chunk_threads = 64;
-  
-  // divide the regions into small parts, for measure and change
+
   void set_chunks() {
     const int chunk_size = 1 << 14;
     vector<int> bounds;
     chunk_owner.clear();
-    for(int i=0; i<isize(regions); i++) 
-      for(int at=0; at<regions[i].qty; at+=chunk_size) bounds.push_back(regions[i].first + at), chunk_owner.push_back(i);
+    for(int i=0; i<isize(regions); i++) for(int at=0; at<regions[i].qty; at+=chunk_size)
+      bounds.push_back(regions[i].first + at), chunk_owner.push_back(i);
     bounds.push_back(solver.N);
     chunks.upload(bounds);
     }
-  
+
   // compute depth for all regions, and also cscale if we know X; returns the greatest depth
   ld measure(bool known_x) {
-    auto& owner = chunk_owner;
-    int n = size(owner) * chunk_threads;
+    int n = size(chunk_owner) * chunk_threads;
     result.need(4 * n * sizeof(double));
     auto& S = solver;
     run("measure_map", n, chunks, S.levels[0].nei, S.hi[0], S.lo[0], S.hi[1], S.lo[1], result);
@@ -789,7 +832,7 @@ struct renderer {
     auto depth_of = [] (double z) { return z > 0 ? band_y(z, 0) : HUGE_VAL; };
     for(auto& r: regions) r.too_deep.clear();
     for(int i=0; i<n; i++) {
-      int r = owner[i / chunk_threads];
+      int r = chunk_owner[i / chunk_threads];
       double z = data[4*i+2];
       sx[r] += data[4*i]; sy[r] += data[4*i+1]; closest[r] = min(closest[r], z);
       if(depth_of(z) > max_depth) regions[r].too_deep.emplace_back(depth_of(z), int(data[4*i+3]));
@@ -804,7 +847,7 @@ struct renderer {
       }
     return deepest;
     }
-  
+
   // the values of X or Y at the given unknowns, as hi, lo, hi, lo...
   vector<double> get(int i, const vector<int>& ids) {
     vector<double> data(2 * ids.size());
@@ -814,15 +857,17 @@ struct renderer {
     result.download(data);
     return data;
     }
-  
-  // points: 5 numbers each, see 'align_images'
+
+  // How different the image would be if it was moved by each of the given matrices. 'points' should contain 5 numbers for
+  // each of the points to compare, see align_images.
   vector<double> evaluate(const vector<transmatrix>& cand, int npoints) {
     vector<double> data, res(cand.size());
     data.reserve(9 * cand.size());
     for(auto& T: cand) flatten(data, T);
     candidates.upload(data);
     // use enough threads even if there are not many candidates
-    int threads = max(1, min(npoints, 16384 / max(isize(cand), 1)));
+    const int enough = 16384;
+    int threads = max(1, min(npoints, enough / max(isize(cand), 1)));
     vector<double> sums(cand.size() * threads);
     result.need(sums.size() * sizeof(double));
     run("align_images", size(sums), threads, candidates, npoints, points, nperiods, periods, steps, result);
@@ -830,11 +875,7 @@ struct renderer {
     for(int i=0; i<isize(sums); i++) res[i / threads] += sums[i];
     return res;
     }
-  
-  // the scale and the range of the integer coordinates, for the last region given to set_moves
-  ld xscale;
-  int xmin, xcount;
-  
+
   // The i-th part of the region will be moved by moves[i], given at the point origins[i] of the axis of the band; any error
   // grows exponentially with the distance, so this should be close to the part. There are no passages between them yet.
   void set_moves(const region& r, const vector<transmatrix>& moves, const vector<int>& origins) {
@@ -858,13 +899,13 @@ struct renderer {
     xmats.upload(data);
     set_seams(vector<int>(moves.size() + 1, 0), {});
     }
-  
+
   // see 'soft cuts' in gpu_kernels.cpp
   void set_seams(const vector<int>& first, const vector<double>& data) {
     seam_first.upload(first);
     seams.upload(data);
     }
-  
+
   // the frames at the given points, moved by the given parts
   vector<transmatrix> place(const region& r, const vector<int>& ids, const vector<int>& parts, bool blend) {
     auto& S = solver;
@@ -872,19 +913,19 @@ struct renderer {
     index.upload(ids);
     index_parts.upload(parts);
     result.need(data.size() * sizeof(double));
-    run("place_points", size(ids), index, index_parts, int(blend), seam_first, seams, S.hi[0], S.lo[0], S.hi[1], S.lo[1], 
+    run("place_points", size(ids), index, index_parts, int(blend), seam_first, seams, S.hi[0], S.lo[0], S.hi[1], S.lo[1],
       double(r.xcenter), double(xscale), xmin, xcount, xmats, nperiods, periods, steps, result);
     result.download(data);
     vector<transmatrix> res(ids.size());
     for(int i=0; i<isize(data); i++) res[i/9][i%9] = data[i];
     return res;
     }
-  
+
   // draw the region with the given image
   void draw(const region& r, int image) {
     auto& S = solver;
-    run("draw_map", r.qty, r.first, S.levels[0].nei, S.levels[0].at, SX, part_of, seam_first, seams, S.hi[0], S.lo[0], S.hi[1], S.lo[1], 
-      double(r.xcenter), double(xscale), xmin, xcount, xmats, nperiods, periods, steps, 
+    run("draw_map", r.qty, r.first, S.levels[0].nei, S.levels[0].at, SX, part_of, seam_first, seams, S.hi[0], S.lo[0], S.hi[1], S.lo[1],
+      double(r.xcenter), double(xscale), xmin, xcount, xmats, nperiods, periods, steps,
       images[image], width[image], height[image], limit(), out);
     }
   };

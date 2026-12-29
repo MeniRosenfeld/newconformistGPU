@@ -15,6 +15,9 @@
 // done
 
 #include <sys/wait.h>
+#include <csignal>
+#include <future>
+#include <mutex>
 
 namespace nconf {
 
@@ -50,7 +53,7 @@ double badapple_scale = 1;
 // moved independently, and the image is bent a bit between them. 0 = do not divide
 ld badapple_soft_ratio = 0;
 
-// with a larger ratio, regions are still cut if some points have the band coordinate larger than this,
+// CPU only: regions are still cut, whatever the ratio is, if some points have the band coordinate larger than this,
 // because ld is not precise enough there
 const ld max_depth = 33;
 
@@ -58,7 +61,8 @@ const ld max_depth = 33;
 // where the program is stuck, if it is. progress_end is the end of the whole video, if this is only a part of it.
 int progress_interval = 0, progress_end = 0;
 
-// with the GPU: if nothing is finished for this many seconds, exit with the code stuck_exit_code, so that the script can try again; 0 = wait forever
+// GPU only: if nothing is finished for this many seconds, exit with the code stuck_exit_code, so that the script can try
+// again; 0 = wait forever
 int stuck_limit = 0;
 const int stuck_exit_code = 3;
 
@@ -106,7 +110,8 @@ void progress_thread() {
     waiting += passed; idle += passed;
     if(p.stage_time != last_stage_time) last_stage_time = p.stage_time, idle = 0;
     if(stuck_limit && idle > stuck_limit) {
-      fprintf(stderr, "stuck in frame %d: nothing done for %s after '%s'\n", p.frame, nice_time(idle).c_str(), p.last_stage.c_str());
+      fprintf(stderr, "stuck in frame %d: nothing done for %s after '%s'\n",
+        p.frame, nice_time(idle).c_str(), p.last_stage.c_str());
       if(input_process > 0) kill(-input_process, SIGKILL);
       if(output_process > 0) kill(-output_process, SIGKILL);
       _exit(stuck_exit_code);
@@ -118,7 +123,8 @@ void progress_thread() {
     time_t t = time(nullptr);
     strftime(clock, sizeof(clock), "%H:%M:%S", localtime(&t));
     int done = p.frame - p.from, end = max(p.to, progress_end);
-    string s = string(clock) + " frame " + std::to_string(p.frame) + ", " + std::to_string(done) + " of " + std::to_string(p.to - p.from) + " done";
+    string s = string(clock) + " frame " + std::to_string(p.frame) + ", " + std::to_string(done)
+      + " of " + std::to_string(p.to - p.from) + " done";
     if(done) {
       double speed = std::chrono::duration<double>(p.frame_start - p.start).count() / done;
       char buf[64];
@@ -184,9 +190,8 @@ vector2<color> opixels;
 
 color& ipixels_scaled(int x, int y) { return current_frame->colors[y * (size_t) SX + x]; }
 
-#if CAP_GPU
+// the GPU version does everything in a different way, not only the solving
 bool use_gpu() { return solver == solver_type::gpu; }
-#endif
 
 bool prepare_for_mapping(const vector<ipoint> pixels) {
    sides.clear();
@@ -477,7 +482,39 @@ bool process_after_split(const vector<ipoint> origpixels, int s, bool can_cut) {
   return true;
   }
 
+// the cuts made in the last frame
+vector<cut_line> last_lines;
+
+void show_log(region_finder& finder) {
+  fputs(finder.log.c_str(), stdout);
+  finder.log = "";
+  }
+
+// the CPU version
+void process_frame() {
+  next_region = 0;
+  auto& finder = current_frame->finder;
+  for(int y=0; y<SY; y++) for(int x=0; x<SX; x++) opixels[y][x] = ipixels_scaled(x, y);
+  
+  // some of them could be cut, and then we get new ones at the end
+  for(int i=0; i<isize(finder.regions); ) {
+    show_log(finder);
+    auto& R = finder.regions[i];
+    vector<ipoint> pixels;
+    finder.for_pixels(R, [&] (ipoint p) { pixels.push_back(p); });
+    if(process_after_split(pixels, R.s, R.can_cut)) { i++; continue; }
+    printf("too deep, needs to be cut\n");
+    finder.cut_anywhere(R);
+    finder.regions.erase(finder.regions.begin() + i);
+    finder.find_regions();
+    }
+
+  last_points = next_points;
+  }
+
 #if CAP_GPU
+// --- the GPU version: all the regions of a frame are mapped together ---
+
 // the ends of a cut; the parts are separated by the bottom or right edges of its pixels
 struct soft_cut { ipoint a, b; int s; };
 
@@ -487,6 +524,8 @@ vector<soft_cut> last_cuts, next_cuts;
 ipoint middle(const soft_cut& c) { return ipoint((c.a.x + c.b.x) / 2, (c.a.y + c.b.y) / 2); }
 int length(const soft_cut& c) { return abs(c.a.x - c.b.x) + abs(c.a.y - c.b.y) + 1; }
 
+// Divide a region into parts, using the same rule as for the ordinary cuts; 'outer' and 'facing' are explained in
+// found_region.
 vector<soft_cut> find_soft_cuts(const vector<pair<ipoint, int>>& outer, const vector<array<int, 3>>& facing, int s) {
   vector<soft_cut> res;
   if(!badapple_soft_ratio) return res;
@@ -546,59 +585,22 @@ vector<soft_cut> find_soft_cuts(const vector<pair<ipoint, int>>& outer, const ve
   return res;
   }
 
-#endif
-
-// the cuts made in the last frame
-vector<cut_line> last_lines;
-
-// how many times the regions of a frame can be cut again, because they were too deep; after this many times, just
-// leave the points which are too deep without tiles
-const int max_cutting_rounds = 6;
-
-void show_log(region_finder& finder) {
-  fputs(finder.log.c_str(), stdout);
-  finder.log = "";
-  }
-
-// the CPU version
-void process_frame() {
-  next_region = 0;
-  auto& finder = current_frame->finder;
-  for(int y=0; y<SY; y++) for(int x=0; x<SX; x++) opixels[y][x] = ipixels_scaled(x, y);
-  
-  // some of them could be cut, and then we get new ones at the end
-  for(int i=0; i<isize(finder.regions); ) {
-    show_log(finder);
-    auto& R = finder.regions[i];
-    vector<ipoint> pixels;
-    finder.for_pixels(R, [&] (ipoint p) { pixels.push_back(p); });
-    if(process_after_split(pixels, R.s, R.can_cut)) { i++; continue; }
-    printf("too deep, needs to be cut\n");
-    finder.cut_anywhere(R);
-    finder.regions.erase(finder.regions.begin() + i);
-    finder.find_regions();
-    }
-
-  last_points = next_points;
-  }
-
-#if CAP_GPU
-// --- the GPU version: all the regions of a frame are mapped together ---
-
-// regions[i] of region_finder and of gpu::renderer describe the same region too
+// The i-th one describes the same region as regions[i] of region_finder and of gpu::renderer. There are three descriptions
+// because finding the regions does not depend on the GPU, and the renderer does not know what the regions are used for.
 struct gpu_region {
   int s;
   int ends[2];                // the ends of the band, as indices in outer
   ipoint corners[2];          // and the pixels outside of them
+  int parts;                  // the number of parts separated by the soft cuts
   vector<soft_cut> cuts;
-  int first_sample, samples, first_lattice, lattice;
-  int parts;
+  // the ranges in sampled_points: some points used to find the center, and the lattice
+  int first_sample, samples, first_lattice, lattice, first_place;
   };
 
 // the isometries which do not change the images, up to the periods
 vector<transmatrix> symmetries;
 
-// The images are periodic, but they usually have more symmetries. Here we check the orientation-preserving symmetries of 
+// The images are periodic, but they usually have more symmetries. Here we check the orientation-preserving symmetries of
 // the {7,3} tiling, which the periods of the zebra pattern belong to.
 void find_symmetries() {
   static const ld pi = acos(ld(-1));
@@ -650,15 +652,15 @@ void find_symmetries() {
   }
 
 gpu::renderer *gpu_renderer;
-vector<gpu_region> gpu_regions;
-vector<gpu_region> last_regions;  // in the last frame
+vector<gpu_region> gpu_regions, last_regions;     // in this frame, and in the last one
 // which part of its region every point belongs to; empty if there are no soft cuts
 vector<int> gpu_part_of;
 
-// we need the previous locations only for the pixels with both coordinates divisible by this
+// We need the previous locations only for the pixels with both coordinates divisible by lattice_step. Large regions do not
+// need all of them to align the image, only every coarse_lattice-th one in each direction.
 int lattice_step;
-// large regions do not need all of them to align the image, only every coarse_lattice-th one in each direction
 const int coarse_lattice = 4;
+// the locations of these pixels in the hyperbolic plane, in the last frame and in this one
 vector2<hyperpoint> last_lattice, next_lattice;
 
 void gpu_init() {
@@ -778,7 +780,7 @@ void gpu_find_ends(gpu_region& r, region_finder& finder, const found_region& R, 
     z++;
     }
   
-  // see AT_BOTTOM etc. in gpu_kernels.cpp
+  // the same as AT_BOTTOM etc. in gpu_kernels.cpp, without the sign
   const int bottom = 2, top = 3, left_end = 4, right_end = 5;
   int phase = bottom;
   for(int j=0; j<os; j++) {
@@ -870,7 +872,11 @@ transmatrix frame_from_band(transmatrix M, const lattice_point& a) {
 // the point b, as seen from the frame at a: ypush(-a.y) * xpush(b.x-a.x) * ypush(b.y) * center
 hyperpoint seen_from(const lattice_point& a, const lattice_point& b) {
   ld dx = b.x - a.x, h = std::sinh(dx/2), vz = std::cosh(b.y);
-  return { std::sinh(dx) * vz, std::sinh(b.y - a.y) - 2*h*h * std::sinh(a.y) * vz, std::cosh(b.y - a.y) + 2*h*h * std::cosh(a.y) * vz };
+  return {
+    std::sinh(dx) * vz,
+    std::sinh(b.y - a.y) - 2*h*h * std::sinh(a.y) * vz,
+    std::cosh(b.y - a.y) + 2*h*h * std::cosh(a.y) * vz
+    };
   }
 
 // The frame which makes the image at the point a the same as in the previous frame of the animation; b is a point close
@@ -908,7 +914,8 @@ ld gpu_choose_move(const vector<lattice_point>& points, const vector<pair<int, i
     };
 
   // usually, one of the points should not move
-  for(auto p: next_to) attempts.push_back(band_from_frame(continuing_frame(points[p.first], points[p.second]), points[p.first]));
+  for(auto p: next_to)
+    attempts.push_back(band_from_frame(continuing_frame(points[p.first], points[p.second]), points[p.first]));
   if(attempts.size()) evaluate();
   
   if(best_dist > .1 * points.size()) {
@@ -967,13 +974,13 @@ transmatrix match_frames(const transmatrix& F, const transmatrix& G, ld along) {
   return best;
   }
 
-// process current_frame, and put the result in the memory of the GPU
-void gpu_process_frame() {
+// how many times the regions of a frame can be cut again, because they were too deep; after this many times, just
+// leave the points which are too deep without tiles
+const int max_cutting_rounds = 6;
+
+// Find X and Y for all the regions of the current frame, after cutting the ones which are too deep.
+void gpu_map_regions(region_finder& finder) {
   auto& R = *gpu_renderer;
-  auto& finder = current_frame->finder;
-  show_log(finder);
-  R.out.upload(current_frame->colors);
-  
   for(int round=0; finder.regions.size(); round++) {
     gpu_prepare_regions(finder);
     stage_done("building grids");
@@ -999,16 +1006,24 @@ void gpu_process_frame() {
     show_log(finder);
     stage_done("finding regions");
     }
+  if(finder.regions.empty()) return;
   
-  if(finder.regions.size()) {
-    R.solve_x();
-    if(gpu_part_of.size()) R.part_of.upload(gpu_part_of);
-    else R.part_of.need(R.solver.N * sizeof(int)), gpu::run("clear_ints", R.solver.N, R.part_of);
-    stage_done("solving");
-    
-    // get the coordinates of the pixels in the lattice, and of a number of others to find the center
-    vector<int> ids;
-    vector<ipoint> places;    // for the lattice
+  R.solve_x();
+  if(gpu_part_of.size()) R.part_of.upload(gpu_part_of);
+  else R.part_of.need(R.solver.N * sizeof(int)), gpu::run("clear_ints", R.solver.N, R.part_of);
+  stage_done("solving");
+  }
+
+// The coordinates are needed by the CPU only for some of the points. For every region, there are:
+// * some points everywhere, to find the center
+// * the points of the lattice, and then the points to the right and below for each of them
+struct sampled_points {
+  vector<int> ids;            // the numbers of the unknowns
+  vector<ipoint> places;      // the pixels, only for the lattice
+  vector<double> xs, ys;      // X and Y, 2 numbers for each point; see renderer::get
+  
+  void get(const region_finder& finder) {
+    auto& R = *gpu_renderer;
     for(int i=0; i<isize(gpu_regions); i++) {
       auto& r = R.regions[i];
       auto& g = gpu_regions[i];
@@ -1017,185 +1032,255 @@ void gpu_process_frame() {
       for(int j=0; j<1001; j++) ids.push_back(r.first + (2*j+1) * (long long) r.qty / 2002);
       g.samples = size(ids) - g.first_sample;
       g.first_lattice = size(ids);
+      g.first_place = size(places);
       for(int j=f.first_run; j<f.first_run+f.runs; j++) {
         auto& run = finder.region_runs[j];
-        if(run.y % lattice_step == 0) for(int x=(run.x0 + lattice_step - 1) / lattice_step * lattice_step; x<run.x1; x+=lattice_step)
+        if(run.y % lattice_step) continue;
+        for(int x=(run.x0 + lattice_step - 1) / lattice_step * lattice_step; x<run.x1; x+=lattice_step)
           ids.push_back(run.id + x - run.x0), places.emplace_back(x, run.y);
         }
       g.lattice = size(ids) - g.first_lattice;
-      // also the points to the right and below
       for(int j=0; j<g.lattice; j++) for(int d: {0, 3}) {
-        int k = ids[g.first_lattice + j], k2 = finder.find_pixel(f, places[size(places) - g.lattice + j] + dv[d]);
+        int k = ids[g.first_lattice + j], k2 = finder.find_pixel(f, places[g.first_place + j] + dv[d]);
         ids.push_back(k2 >= 0 ? k2 : k);
         }
       }
-    auto xs = R.get(0, ids), ys = R.get(1, ids);
+    xs = R.get(0, ids); ys = R.get(1, ids);
+    }
+  };
 
-    int lattice_at = 0;
-    for(int i=0; i<isize(gpu_regions); i++) {
-      auto& r = R.regions[i];
-      auto& g = gpu_regions[i];
-      auto& f = finder.regions[i];
-      const ipoint *region_places = places.data() + lattice_at;
-      lattice_at += g.lattice;
-      printf("region %d: side %d, %d points, scale %Lf, depth %Lf\n", i, g.s, r.qty, r.cscale, r.depth);
-      if(!(r.cscale > 1e-6)) { printf("failed\n"); continue; }
-      
-      vector<double> centers;
-      for(int j=g.first_sample; j<g.first_sample+g.samples; j++) centers.push_back(xs[2*j]);
-      std::nth_element(centers.begin(), centers.begin() + g.samples/2, centers.end());
-      r.xcenter = centers[g.samples/2];
-      
-      // the band coordinates of the lattice
-      vector<lattice_point> lattice;
-      std::map<ipoint, int> index_of;
-      ld xscale = acos(ld(-1)) / r.cscale;
-      for(int j=0; j<g.lattice; j++) {
-        int k = g.first_lattice + j, n = g.first_lattice + g.lattice + 2*j;
-        lattice_point l;
-        l.p = region_places[j];
-        l.x = ((xs[2*k] - r.xcenter) + xs[2*k+1]) * xscale;
-        l.y = R.band_y(ys[2*k], ys[2*k+1]);
-        // the map is conformal, so the derivatives of X are enough
-        ld d1 = (xs[2*n] - xs[2*k]) + (xs[2*n+1] - xs[2*k+1]), d2 = (xs[2*n+2] - xs[2*k]) + (xs[2*n+3] - xs[2*k+1]);
-        l.size = 1 / (std::hypot(d1, d2) * xscale * std::cosh(l.y));
-        // not known if there is nothing to the right or below
-        if(ids[n] == ids[k] || ids[n+1] == ids[k]) l.size = 0;
-        // too deep to be known, and not visible; the coordinates could be even infinite, so they must not be used
-        if(!(abs(l.y) < gpu::max_depth + 5) || !(l.size > 0)) l.size = l.y = 0;
-        index_of[l.p] = size(lattice);
-        lattice.push_back(l);
-        }
-      
-      stage_done("preparing alignment");
-      
-      // Align every part; the previous image is the most important where it is the largest, since any changes are the
-      // most visible there. Start with the largest part, and then go through the passages.
-      vector<int> lattice_part;
-      auto part_of = [&] (int id) { return gpu_part_of.empty() ? 0 : gpu_part_of[id]; };
-      for(int j=0; j<g.lattice; j++) lattice_part.push_back(part_of(ids[g.first_lattice + j]));
-      vector<int> part_points(g.parts, 0);
-      for(int p: lattice_part) part_points[p]++;
-      struct passage { int k, k2, parts[2]; ipoint a, b; };
-      vector<passage> passages;
-      for(auto& c: g.cuts) {
-        passage p;
-        p.k = finder.find_pixel(f, middle(c));
-        p.k2 = p.k < 0 ? -1 : finder.find_pixel(f, middle(c) + dv[c.a.x == c.b.x ? 0 : 3]);
-        if(p.k2 < 0) continue;
-        p.parts[0] = part_of(p.k); p.parts[1] = part_of(p.k2);
-        p.a = c.a; p.b = c.b;
-        if(p.parts[0] != p.parts[1]) passages.push_back(p);
-        }
-      vector<transmatrix> moves(g.parts, xpush(0));
-      vector<int> origins(g.parts, 0);
-      vector<char> known(g.parts, false);
-      vector<pair<int, int>> queue;   // parts, and the ones we came from
-      queue.emplace_back(std::max_element(part_points.begin(), part_points.end()) - part_points.begin(), -1);
-      known[queue[0].first] = true;
-      for(int q=0; q<isize(queue); q++) {
-        auto [part, from] = queue[q];
-        for(auto& p: passages) for(int z: {0, 1}) if(p.parts[z] == part && !known[p.parts[!z]]) {
-          known[p.parts[!z]] = true;
-          queue.emplace_back(p.parts[!z], part);
-          }
-        vector<pair<ld, int>> order;
-        int step = lattice_step * coarse_lattice;
-        for(;; step /= 2) {
-          for(int j=0; j<g.lattice; j++) if(lattice_part[j] == part && lattice[j].size > 0 && lattice[j].p.x % step == 0 && lattice[j].p.y % step == 0)
-            order.emplace_back(-lattice[j].size, j);
-          if(order.size() >= 40 || step == lattice_step) break;
-          order.clear();
-          }
-        sort(order.begin(), order.end());
-        order.resize((order.size() + 2) / 3);
-        // moves[part] describes what happens to the point of the axis which is the closest to the largest point
-        if(order.size()) origins[part] = int(floor(lattice[order[0].second].x + .5));
-        vector<lattice_point> points;
-        vector<int> position(g.lattice, -1);
-        for(auto o: order) {
-          position[o.second] = size(points);
-          points.push_back(lattice[o.second]);
-          points.back().x -= origins[part];
-          }
-        vector<pair<int, int>> next_to;
-        for(int i=0; i<isize(points); i++) for(auto dir: {ipoint(1, 0), ipoint(0, 1), ipoint(-1, 0), ipoint(0, -1)}) {
-          auto it = index_of.find(points[i].p + ipoint(dir.x * step, dir.y * step));
-          if(it != index_of.end() && position[it->second] >= 0) next_to.emplace_back(i, position[it->second]);
-          }
-        ld dist = gpu_choose_move(points, next_to, moves[part]);
-        // nothing similar in the previous frame, so avoid bending the image
-        bool fresh = dist > .3;
-        if(fresh && from >= 0) moves[part] = moves[from], origins[part] = origins[from];
-        printf("average distance: %Lf, %d points\n", dist, isize(points));
-        }
-      stage_done("aligning");
-      
-      R.set_moves(r, moves, origins);
-      if(passages.size()) {
-        // the center, a point on the other side, and the ends
-        vector<int> seam_ids, seam_parts;
-        for(auto& p: passages) {
-          for(int k: {p.k, p.k2, finder.find_pixel(f, p.a), finder.find_pixel(f, p.b)}) seam_ids.push_back(k), seam_parts.push_back(p.parts[0]);
-          seam_ids.push_back(p.k); seam_parts.push_back(p.parts[1]);
-          }
-        auto frames = R.place(r, seam_ids, seam_parts, false);
-        auto sxs = R.get(0, seam_ids), sys = R.get(1, seam_ids);
-        vector<vector<double>> found(g.parts);
-        for(int i=0; i<isize(passages); i++) {
-          auto& p = passages[i];
-          auto at = [&] (int j) {
-            j += 5 * i;
-            lattice_point l;
-            l.x = ((sxs[2*j] - sxs[10*i]) + (sxs[2*j+1] - sxs[10*i+1])) * xscale;
-            l.y = R.band_y(sys[2*j], sys[2*j+1]);
-            return l;
-            };
-          auto c = at(0);
-          // too deep to be visible
-          if(!(abs(c.y) < gpu::max_depth + 5)) continue;
-          auto e1 = seen_from(c, at(2)), e2 = seen_from(c, at(3)), across = seen_from(c, at(1));
-          // the line through e1 and e2
-          hyperpoint line;
-          for(int j=0; j<3; j++) line[j] = e1[(j+1)%3] * e2[(j+2)%3] - e1[(j+2)%3] * e2[(j+1)%3];
-          ld norm = sqrt(line[0] * line[0] + line[1] * line[1] - line[2] * line[2]);
-          // positive in parts[0]
-          if((across[0] * line[0] + across[1] * line[1] + (across[2] - 1) * line[2]) > 0) norm = -norm;
-          if(!(abs(norm) > 0) || std::isinf(norm)) continue;
-          for(auto& v: line) v /= norm;
-          auto F = frames[5*i], G = match_frames(F, frames[5*i+4], std::atan2(line[1], line[0]));
-          for(int z: {0, 1}) {
-            auto& f = found[p.parts[z]];
-            f.push_back(sxs[10*i]); f.push_back(sxs[10*i+1]); f.push_back(c.y);
-            for(ld v: line) f.push_back(z ? -v : v);
-            gpu::flatten(f, z ? G : F);
-            gpu::flatten(f, z ? F : G);
-            }
-          }
-        vector<int> first = {0};
-        vector<double> seams;
-        for(auto& f: found) {
-          seams.insert(seams.end(), f.begin(), f.end());
-          first.push_back(seams.size() / 24);
-          }
-        R.set_seams(first, seams);
-        }
-      R.draw(r, g.s);
-      
-      auto places = R.place(r, vector<int>(ids.begin() + g.first_lattice, ids.begin() + g.first_lattice + g.lattice), lattice_part, true);
-      for(int j=0; j<g.lattice; j++) {
-        auto p = lattice[j].p;
-        hyperpoint h{places[j][2], places[j][5], places[j][8]};
-        // not known in the narrow branches which are too deep to compute
-        if(!std::isfinite(h[0]) || !std::isfinite(h[1]) || !std::isfinite(h[2])) h = hyperpoint{0, 0, 1};
-        next_lattice[p.y / lattice_step][p.x / lattice_step] = h;
-        }
-      next_cuts.insert(next_cuts.end(), g.cuts.begin(), g.cuts.end());
-      stage_done("drawing");
+// aligning and drawing a single region, which is already mapped
+struct region_drawer {
+  const region_finder& finder;
+  const sampled_points& samples;
+  gpu::renderer& R;
+  // three descriptions of this region
+  const found_region& f;
+  gpu::renderer::region& r;
+  const gpu_region& g;
+  
+  region_drawer(const region_finder& finder, const sampled_points& samples, int i) : finder(finder), samples(samples),
+    R(*gpu_renderer), f(finder.regions[i]), r(R.regions[i]), g(gpu_regions[i]) {}
+  
+  // the band coordinates change by this when X changes by 1
+  ld xscale;
+  
+  // the points of the lattice, their numbers, and the parts they are in
+  vector<lattice_point> lattice;
+  std::map<ipoint, int> index_of;
+  vector<int> lattice_ids, lattice_part;
+  
+  // a soft cut which separates two different parts: its ends, the points on both sides of its center, and their parts
+  struct passage { int k, k2, parts[2]; ipoint a, b; };
+  vector<passage> passages;
+  
+  // how the parts are moved; see renderer::set_moves
+  vector<transmatrix> moves;
+  vector<int> origins;
+  
+  int part_of(int id) { return gpu_part_of.empty() ? 0 : gpu_part_of[id]; }
+  
+  void find_center() {
+    vector<double> centers;
+    for(int j=g.first_sample; j<g.first_sample+g.samples; j++) centers.push_back(samples.xs[2*j]);
+    std::nth_element(centers.begin(), centers.begin() + g.samples/2, centers.end());
+    r.xcenter = centers[g.samples/2];
+    }
+  
+  void find_lattice() {
+    auto &ids = samples.ids;
+    auto &xs = samples.xs, &ys = samples.ys;
+    for(int j=0; j<g.lattice; j++) {
+      // n and n+1 are the points to the right and below
+      int k = g.first_lattice + j, n = g.first_lattice + g.lattice + 2*j;
+      lattice_point l;
+      l.p = samples.places[g.first_place + j];
+      l.x = ((xs[2*k] - r.xcenter) + xs[2*k+1]) * xscale;
+      l.y = R.band_y(ys[2*k], ys[2*k+1]);
+      // the map is conformal, so the derivatives of X are enough
+      ld d1 = (xs[2*n] - xs[2*k]) + (xs[2*n+1] - xs[2*k+1]), d2 = (xs[2*n+2] - xs[2*k]) + (xs[2*n+3] - xs[2*k+1]);
+      l.size = 1 / (std::hypot(d1, d2) * xscale * std::cosh(l.y));
+      // not known if there is nothing to the right or below
+      if(ids[n] == ids[k] || ids[n+1] == ids[k]) l.size = 0;
+      // too deep to be known, and not visible; the coordinates could be even infinite, so they must not be used
+      if(!(abs(l.y) < gpu::max_depth + 5) || !(l.size > 0)) l.size = l.y = 0;
+      index_of[l.p] = size(lattice);
+      lattice.push_back(l);
+      lattice_ids.push_back(ids[k]);
+      lattice_part.push_back(part_of(ids[k]));
       }
     }
   
-  if(finder.regions.size()) R.solver.keep_solution(), last_regions = std::move(gpu_regions);
+  void find_passages() {
+    for(auto& c: g.cuts) {
+      passage p;
+      p.k = finder.find_pixel(f, middle(c));
+      p.k2 = p.k < 0 ? -1 : finder.find_pixel(f, middle(c) + dv[c.a.x == c.b.x ? 0 : 3]);
+      if(p.k2 < 0) continue;
+      p.parts[0] = part_of(p.k); p.parts[1] = part_of(p.k2);
+      p.a = c.a; p.b = c.b;
+      if(p.parts[0] != p.parts[1]) passages.push_back(p);
+      }
+    }
+  
+  // Align a part to the previous frame. 'from' is another part, already aligned, on the other side of some passage, or -1.
+  void align_part(int part, int from) {
+    // The previous image is the most important where it is the largest, since any changes are the most visible there.
+    vector<pair<ld, int>> order;
+    int step = lattice_step * coarse_lattice;
+    for(;; step /= 2) {
+      for(int j=0; j<g.lattice; j++) {
+        auto& l = lattice[j];
+        if(lattice_part[j] == part && l.size > 0 && l.p.x % step == 0 && l.p.y % step == 0) order.emplace_back(-l.size, j);
+        }
+      if(order.size() >= 40 || step == lattice_step) break;
+      order.clear();
+      }
+    sort(order.begin(), order.end());
+    order.resize((order.size() + 2) / 3);
+    // moves[part] describes what happens to the point of the axis which is the closest to the largest point
+    if(order.size()) origins[part] = int(floor(lattice[order[0].second].x + .5));
+    vector<lattice_point> points;
+    vector<int> position(g.lattice, -1);
+    for(auto o: order) {
+      position[o.second] = size(points);
+      points.push_back(lattice[o.second]);
+      points.back().x -= origins[part];
+      }
+    vector<pair<int, int>> next_to;
+    for(int i=0; i<isize(points); i++) for(auto dir: {ipoint(1, 0), ipoint(0, 1), ipoint(-1, 0), ipoint(0, -1)}) {
+      auto it = index_of.find(points[i].p + ipoint(dir.x * step, dir.y * step));
+      if(it != index_of.end() && position[it->second] >= 0) next_to.emplace_back(i, position[it->second]);
+      }
+    ld dist = gpu_choose_move(points, next_to, moves[part]);
+    // nothing similar in the previous frame, so avoid bending the image
+    if(dist > .3 && from >= 0) moves[part] = moves[from], origins[part] = origins[from];
+    printf("average distance: %Lf, %d points\n", dist, isize(points));
+    }
+  
+  // align all the parts, starting with the largest one, and then going through the passages
+  void align() {
+    moves.assign(g.parts, xpush(0));
+    origins.assign(g.parts, 0);
+    vector<int> part_points(g.parts, 0);
+    for(int p: lattice_part) part_points[p]++;
+    vector<char> known(g.parts, false);
+    vector<pair<int, int>> queue;   // parts, and the ones we came from
+    queue.emplace_back(std::max_element(part_points.begin(), part_points.end()) - part_points.begin(), -1);
+    known[queue[0].first] = true;
+    for(int q=0; q<isize(queue); q++) {
+      auto [part, from] = queue[q];
+      for(auto& p: passages) for(int z: {0, 1}) if(p.parts[z] == part && !known[p.parts[!z]]) {
+        known[p.parts[!z]] = true;
+        queue.emplace_back(p.parts[!z], part);
+        }
+      align_part(part, from);
+      }
+    }
+  
+  // describe the passages, as explained at 'soft cuts' in gpu_kernels.cpp
+  void prepare_seams() {
+    // Five points for each passage: the center, a point on the other side, and the ends, all moved by the first part, and
+    // the center again, moved by the second one.
+    vector<int> seam_ids, seam_parts;
+    for(auto& p: passages) {
+      for(int k: {p.k, p.k2, finder.find_pixel(f, p.a), finder.find_pixel(f, p.b)})
+        seam_ids.push_back(k), seam_parts.push_back(p.parts[0]);
+      seam_ids.push_back(p.k); seam_parts.push_back(p.parts[1]);
+      }
+    auto frames = R.place(r, seam_ids, seam_parts, false);
+    auto xs = R.get(0, seam_ids), ys = R.get(1, seam_ids);
+    
+    vector<vector<double>> found(g.parts);
+    for(int i=0; i<isize(passages); i++) {
+      auto& p = passages[i];
+      auto at = [&] (int j) {
+        j += 5 * i;
+        lattice_point l;
+        l.x = ((xs[2*j] - xs[10*i]) + (xs[2*j+1] - xs[10*i+1])) * xscale;
+        l.y = R.band_y(ys[2*j], ys[2*j+1]);
+        return l;
+        };
+      auto c = at(0);
+      // too deep to be visible
+      if(!(abs(c.y) < gpu::max_depth + 5)) continue;
+      auto e1 = seen_from(c, at(2)), e2 = seen_from(c, at(3)), across = seen_from(c, at(1));
+      // the line through e1 and e2
+      hyperpoint line;
+      for(int j=0; j<3; j++) line[j] = e1[(j+1)%3] * e2[(j+2)%3] - e1[(j+2)%3] * e2[(j+1)%3];
+      ld norm = sqrt(line[0] * line[0] + line[1] * line[1] - line[2] * line[2]);
+      // positive in parts[0]
+      if((across[0] * line[0] + across[1] * line[1] + (across[2] - 1) * line[2]) > 0) norm = -norm;
+      if(!(abs(norm) > 0) || std::isinf(norm)) continue;
+      for(auto& v: line) v /= norm;
+      auto F = frames[5*i], G = match_frames(F, frames[5*i+4], std::atan2(line[1], line[0]));
+      for(int z: {0, 1}) {
+        auto& data = found[p.parts[z]];
+        data.push_back(xs[10*i]); data.push_back(xs[10*i+1]); data.push_back(c.y);
+        for(ld v: line) data.push_back(z ? -v : v);
+        gpu::flatten(data, z ? G : F);
+        gpu::flatten(data, z ? F : G);
+        }
+      }
+    vector<int> first = {0};
+    vector<double> seams;
+    for(auto& data: found) {
+      seams.insert(seams.end(), data.begin(), data.end());
+      first.push_back(seams.size() / gpu::seam_size);
+      }
+    R.set_seams(first, seams);
+    }
+  
+  // remember the locations for the next frame
+  void save_lattice() {
+    auto frames = R.place(r, lattice_ids, lattice_part, true);
+    for(int j=0; j<g.lattice; j++) {
+      auto p = lattice[j].p;
+      hyperpoint h{frames[j][2], frames[j][5], frames[j][8]};
+      // not known in the narrow branches which are too deep to compute
+      if(!std::isfinite(h[0]) || !std::isfinite(h[1]) || !std::isfinite(h[2])) h = hyperpoint{0, 0, 1};
+      next_lattice[p.y / lattice_step][p.x / lattice_step] = h;
+      }
+    next_cuts.insert(next_cuts.end(), g.cuts.begin(), g.cuts.end());
+    }
+  
+  void draw() {
+    if(!(r.cscale > 1e-6)) { printf("failed\n"); return; }
+    xscale = acos(ld(-1)) / r.cscale;
+    find_center();
+    find_lattice();
+    find_passages();
+    stage_done("preparing alignment");
+    align();
+    stage_done("aligning");
+    R.set_moves(r, moves, origins);
+    if(passages.size()) prepare_seams();
+    R.draw(r, g.s);
+    save_lattice();
+    stage_done("drawing");
+    }
+  };
+
+// process current_frame, and put the result in the memory of the GPU
+void gpu_process_frame() {
+  auto& R = *gpu_renderer;
+  auto& finder = current_frame->finder;
+  show_log(finder);
+  R.out.upload(current_frame->colors);
+  
+  gpu_map_regions(finder);
+  if(finder.regions.size()) {
+    sampled_points samples;
+    samples.get(finder);
+    for(int i=0; i<isize(gpu_regions); i++) {
+      auto& r = R.regions[i];
+      printf("region %d: side %d, %d points, scale %Lf, depth %Lf\n", i, gpu_regions[i].s, r.qty, r.cscale, r.depth);
+      region_drawer(finder, samples, i).draw();
+      }
+    R.solver.keep_solution();
+    last_regions = std::move(gpu_regions);
+    }
+  
   last_lattice = next_lattice;
   last_cuts = std::move(next_cuts);
   next_cuts.clear();
@@ -1231,18 +1316,14 @@ template<class T> void transfer_rows(vector2<T>& v, FILE *f, bool save) {
 void transfer_state(const string& fname, bool save) {
   FILE *f = fopen(fname.c_str(), save ? "wb" : "rb");
   if(!f) die("could not open: " + fname);
-  bool on_gpu = false;
-  #if CAP_GPU
-  on_gpu = use_gpu();
-  #endif
   // the last one also tells the version of this format
-  int header[3] = {SX, SY, on_gpu + 4}, expected[3] = {SX, SY, on_gpu + 4};
+  int header[3] = {SX, SY, use_gpu() + 4}, expected[3] = {SX, SY, use_gpu() + 4};
   if(save) fwrite(header, sizeof(header), 1, f);
   else if(fread(header, sizeof(header), 1, f) != 1 || !std::equal(header, header+3, expected))
     die("this state is for other settings, or from another version: " + fname);
   transfer_list(last_lines, f, save);
   #if CAP_GPU
-  if(on_gpu) {
+  if(use_gpu()) {
     transfer_rows(last_lattice, f, save);
     transfer_list(last_cuts, f, save);
     }
@@ -1259,10 +1340,7 @@ void badapple(int fbase, int froof, const char *outfile) {
   bblack = readPng("badapple-black.png");
   bwhite = readPng("badapple-white.png");
 
-  #if CAP_GPU
-  if(!use_gpu())
-  #endif
-    {
+  if(!use_gpu()) {
     last_points.resize2(SX, SY);
     next_points.resize2(SX, SY);
     resize_pt();
@@ -1293,7 +1371,8 @@ void badapple(int fbase, int froof, const char *outfile) {
     ::close(tab[0]);
     // skip the frames we do not need
     string skip = fbase > 0 ? " -vf trim=start_frame=" + std::to_string(fbase) + ",setpts=PTS-STARTPTS" : "";
-    string command = "ffmpeg -y -i " + shell_quote(badapple_input) + skip + " -f rawvideo -pix_fmt bgra /dev/fd/" + std::to_string(tab[1]) + " 2>/dev/null </dev/null";
+    string command = "ffmpeg -y -i " + shell_quote(badapple_input) + skip
+      + " -f rawvideo -pix_fmt bgra /dev/fd/" + std::to_string(tab[1]) + " 2>/dev/null </dev/null";
     int sys = system(command.c_str());
     fprintf(stderr, "input system call returned %d: %s\n", sys, strerror(errno));
     ::close(tab[1]);
@@ -1342,18 +1421,12 @@ void badapple(int fbase, int froof, const char *outfile) {
   progress.from = progress.frame = fbase; progress.to = froof;
   progress.start = progress.frame_start = progress.stage_time = std::chrono::steady_clock::now();
   progress.last_stage = "starting";
-  #if CAP_GPU
-  if(!use_gpu())
-  #endif
-    stuck_limit = 0;
+  if(!use_gpu()) stuck_limit = 0;
   std::thread reporter;
   if(progress_interval) reporter = std::thread(progress_thread);
   
   // While the GPU is busy with a frame, the CPU prepares the next one, and sends the previous one to the output.
-  bool background = false;
-  #if CAP_GPU
-  background = use_gpu();
-  #endif
+  const bool background = use_gpu();
   prepared_frame frames[2];
   std::future<void> preparing, writing;
   // did we make more cuts since we have started preparing this frame?
@@ -1386,7 +1459,7 @@ void badapple(int fbase, int froof, const char *outfile) {
     title = "Bad Apple frame " + std::to_string(i);
     
     last_lines = current_frame->finder.lines;
-    if(background && i+1 < froof) 
+    if(background && i+1 < froof)
       preparing = std::async(std::launch::async, &prepared_frame::prepare, &frames[!(i & 1)], tab[0], last_lines);
     
     #if CAP_GPU

@@ -15,9 +15,6 @@
 
 #include <atomic>
 #include <chrono>
-#include <csignal>
-#include <future>
-#include <mutex>
 #include <thread>
 
 #if CAP_CHOLMOD
@@ -27,7 +24,6 @@
 namespace nconf {
 
 // call f(0), ..., f(qty-1), each in its own thread
-
 template<class F> void in_threads(int qty, const F& f) {
   vector<std::thread> threads;
   for(int t=1; t<qty; t++) threads.emplace_back([&f, t] { f(t); });
@@ -42,7 +38,6 @@ int thread_count(int n) {
   }
 
 // call f(from, to) for ranges covering 0..n-1
-
 template<class F> void parallel_for(int n, const F& f) {
   int threads = thread_count(n);
   in_threads(threads, [&] (int t) { f(int((long long) n * t / threads), int((long long) n * (t+1) / threads)); });
@@ -53,8 +48,6 @@ struct stencil_system {
   vector<array<int, 4>> nei;       // unknowns in the directions dv[0..3], -1 if none
   vector<double> diag[2];          // for X and Y; these are small integers
   vector<ld> rhs[2];               // for X and Y
-  // keeps the memory
-  void clear() { points.clear(); nei.clear(); for(int i: {0, 1}) diag[i].clear(), rhs[i].clear(); }
   };
 
 struct solver_backend {
@@ -69,23 +62,20 @@ struct solver_backend {
   virtual void solve_precisely(const stencil_system& sys, int i, vector<ld>& x);
   };
 
-// The known value of Y in a point which is neither inner nor in the boundary.
-ld known_y(const datapoint& p) { return p.x[1]; }
+// Number the unknowns, and list their equations. This has to agree with build_equations.
 
-// Number the unknowns in the given rectangle, and list the equations, adding them to the ones already
-// in sys. This has to agree with build_equations. The array ids is used temporarily.
-
-template<class Map> void add_to_system(Map& ptmap, vector2<int>& ids, stencil_system& sys, ipoint lo, ipoint hi) {
-  int first = size(sys.points);
-  for(int y=lo.y; y<=hi.y; y++)
-  for(int x=lo.x; x<=hi.x; x++)
+void build_system(pointmap& ptmap, stencil_system& sys) {
+  vector2<int> ids;
+  ids.resize2(SX, SY);
+  for(int y=0; y<SY; y++)
+  for(int x=0; x<SX; x++)
     if(inner(ptmap[y][x].type)) ids[y][x] = size(sys.points), sys.points.emplace_back(x, y);
-  
+
   int N = size(sys.points);
   sys.nei.resize(N);
   for(int i: {0, 1}) sys.diag[i].resize(N), sys.rhs[i].resize(N);
-  
-  parallel_for(N - first, [&] (int from, int to) { for(int k=first+from; k<first+to; k++) {
+
+  parallel_for(N, [&] (int from, int to) { for(int k=from; k<to; k++) {
     auto xy = sys.points[k];
     auto type = ptmap[xy].type;
     int xp = 0, yp = 0, bw = edge_boundary ? 2 : 1;
@@ -100,18 +90,12 @@ template<class Map> void add_to_system(Map& ptmap, vector2<int>& ids, stencil_sy
       yp += (p2.type == ptype::top || p2.type == ptype::bottom || infinitary(p2.type)) ? bw : 1;
       if(p2.type == ptype::bottom) by += bw;
       else if(infinitary(p2.type)) by += bw * .5;
-      else if(p2.type != ptype::top && !inner(p2.type)) by += known_y(p2);
+      // neither inner nor in the boundary: the value is known
+      else if(p2.type != ptype::top && !inner(p2.type)) by += p2.x[1];
       }
     sys.diag[0][k] = xp; sys.rhs[0][k] = bx;
     sys.diag[1][k] = yp; sys.rhs[1][k] = by;
     } });
-  }
-
-void build_system(pointmap& ptmap, stencil_system& sys) {
-  vector2<int> ids;
-  ids.resize2(SX, SY);
-  add_to_system(ptmap, ids, sys, ipoint(0, 0), ipoint(SX-1, SY-1));
-  int N = size(sys.points);
 
   // X is determined only up to a constant in components not touching left_inf or right_inf
   // (e.g., in rings), so set it to 0 at one point
@@ -139,17 +123,17 @@ void build_system(pointmap& ptmap, stencil_system& sys) {
 struct dissection {
   const vector<ipoint>& points;
   vector<int> order, buf, cnt[2];
-  
+
   dissection(const vector<ipoint>& p) : points(p) {
     order.resize(size(p)); buf.resize(size(p));
     for(int i=0; i<isize(order); i++) order[i] = i;
     split(0, size(order));
     }
-  
+
   void split(int from, int to) {
     int n = to - from;
     if(n <= 4) return;
-    
+
     ipoint lo = points[order[from]], hi = lo;
     for(int i=from; i<to; i++) {
       auto p = points[order[i]];
@@ -162,7 +146,7 @@ struct dissection {
       auto p = points[order[i]];
       cnt[0][p.x - lo.x]++; cnt[1][p.y - lo.y]++;
       }
-    
+
     // the cost of a cut is its length, with a penalty for unbalanced parts
     double bestcost = HUGE_VAL;
     int axis = 0, at = 0;
@@ -179,7 +163,7 @@ struct dissection {
         }
       }
     if(bestcost == HUGE_VAL) return;
-    
+
     auto part_of = [&] (int id) {
       int v = axis ? points[id].y - lo.y : points[id].x - lo.x;
       return v < at ? 0 : v > at ? 1 : 2;
@@ -189,7 +173,7 @@ struct dissection {
     int mid1 = pos[1], mid2 = pos[2];
     for(int i=from; i<to; i++) buf[pos[part_of(order[i])]++] = order[i];
     std::copy(buf.begin() + from, buf.begin() + to, order.begin() + from);
-    
+
     split(from, mid1);
     split(mid1, mid2);
     }
@@ -202,24 +186,24 @@ struct cholmod_backend : solver_backend {
   cholmod_common cc;
   cholmod_sparse *A = nullptr;
   cholmod_factor *L = nullptr;
-  
+
   cholmod_backend() {
     cholmod_l_start(&cc);
     cc.nmethods = 1;
     cc.method[0].ordering = CHOLMOD_GIVEN;
     cc.supernodal = CHOLMOD_SUPERNODAL;
     }
-  
+
   ~cholmod_backend() {
     cholmod_l_free_factor(&L, &cc);
     cholmod_l_free_sparse(&A, &cc);
     cholmod_l_finish(&cc);
     }
-  
+
   void check(const char *where) {
     if(cc.status != CHOLMOD_OK) die(string("CHOLMOD failed: ") + where + ", status " + std::to_string(cc.status));
     }
-  
+
   void analyze(const stencil_system& sys) override {
     int N = size(sys.nei);
     size_t entries = N;
@@ -240,7 +224,7 @@ struct cholmod_backend : solver_backend {
     L = cholmod_l_analyze_p(A, perm.data(), nullptr, 0, &cc);
     check("analyze");
     }
-  
+
   void factorize(const stencil_system& sys, int i) override {
     auto Ap = (int64_t*) A->p;
     auto Ax = (double*) A->x;
@@ -248,7 +232,7 @@ struct cholmod_backend : solver_backend {
     cholmod_l_factorize(A, L, &cc);
     check("factorize");
     }
-  
+
   void solve(const vector<double>& rhs, vector<double>& x) override {
     cholmod_dense b;
     b.nrow = b.nzmax = b.d = size(rhs); b.ncol = 1;
@@ -263,6 +247,7 @@ struct cholmod_backend : solver_backend {
   };
 #endif
 
+// the ones which are not compiled in cannot be chosen
 enum class solver_type { builtin, multigrid, cholmod, gpu };
 
 #if CAP_CHOLMOD
@@ -327,6 +312,7 @@ void solver_backend::solve_precisely(const stencil_system& sys, int i, vector<ld
   refined_solve(*this, sys, i, x);
   }
 
+// use the given solver to find the coordinates of all the inner points
 void computemap_sparse(pointmap& ptmap, solver_backend& backend) {
   auto start = std::chrono::steady_clock::now();
   auto report = [&] (const char *what) {

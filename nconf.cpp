@@ -58,8 +58,6 @@
 #include <algorithm>
 #include <functional>
 #include <queue>
-#include <deque>
-#include <chrono>
 #include <complex>
 
 namespace nconf {
@@ -266,7 +264,7 @@ void createb_rectangle() {
 // the starting direction, split the rest of the boundary to
 // top and bottom.
 
-template<class Map> void split_boundary(Map& ptmap, ipoint axy, ipoint bxy, int d) {
+void split_boundary(pointmap& ptmap, ipoint axy, ipoint bxy, int d) {
 
   ptmap[axy].type = ptype::left_inf;
 
@@ -294,11 +292,9 @@ ld hypot(ipoint a) { return std::hypot(a.x, a.y); }
 // find the point on the boundary nearest to cxy
 
 
-// (if there is a hint that it is in the given rectangle, look only there)
-
-template<class Map> vector<tuple<ipoint, int>> all_boundary(Map& ptmap, ipoint lo = ipoint(0, 0), ipoint hi = ipoint(1<<30, 1<<30)) {
+vector<tuple<ipoint, int>> all_boundary(pointmap& ptmap) {
   vector<tuple<ipoint, int>> res;
-  for(int y=max(1, lo.y); y<min(SY-1, hi.y+1); y++) for(int x=max(0, lo.x); x<min(SX-1, hi.x+1); x++) {
+  for(int y=1; y<SY-1; y++) for(int x=0; x<SX-1; x++) {
     ipoint xy(x, y);
     for(int d=0; d<4; d++)
       if(ptmap[xy].type == ptype::outside && ptmap[xy + dv[d]].type == ptype::inside)
