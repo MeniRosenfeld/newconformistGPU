@@ -136,9 +136,11 @@ This is the only addition which changes the mathematics, so here is how it works
   placed differently than in the older versions, since tiny movements of the center are multiplied by exp(distance)
   there.
 * Images drawn by the GPU were compared with a separate computation in quadruple precision.
-* The GPU code was developed with an emulated OpenCL device (PoCL). The CUDA version has also been run on an RTX 4060,
-  in WSL2, with parts of a real 4K video. OpenCL has not been tested on a real GPU.
-* Soft cuts and the removal of specks have so far been tested only with synthetic animations.
+* The GPU code was developed with an emulated OpenCL device (PoCL). The CUDA version was then used on an RTX 4060, in
+  WSL2, to render the whole Bad Apple video in 4K at 60 FPS (13,144 frames), which took about 4 hours. OpenCL has not
+  been tested on a real GPU.
+* Soft cuts were tested with synthetic animations, and tried on a part of the real video. They did not look good enough
+  there, so the whole video was made with ordinary cuts.
 
 ## Questions for the original author
 
